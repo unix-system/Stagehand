@@ -36,6 +36,8 @@ export interface NodeInfo {
 interface PendingCommand {
   command: Command;
   timeoutMs: number;
+  startGraceMs: number;
+  started: boolean;
   resolve: (v: unknown) => void;
   reject: (e: StagehandError) => void;
   timer: NodeJS.Timeout | null;
@@ -71,6 +73,11 @@ export interface SendOptions {
    * caller is responsible for cancelling it on the node (e.g. with a `cancel` command).
    */
   abortQueuedOnly?: boolean;
+  /**
+   * Time the node may take to start work after delivery. When set, `timeoutMs` runs from the node's
+   * start signal (`markStarted`) instead of from delivery, and a node that never starts fails with its own message.
+   */
+  startGraceMs?: number;
 }
 
 export interface RegistryOptions {
@@ -371,18 +378,38 @@ export class NodeRegistry {
     if (!waiter.deliver(p.command)) return; // connection gone; keep command queued
     r.queue.splice(idx, 1);
     r.inflight.set(p.command.id, p);
-    if (p.timeoutMs > 0 && Number.isFinite(p.timeoutMs)) {
-      p.timer = setTimeout(() => {
-        if (!r.inflight.delete(p.command.id)) return;
-        p.cleanup();
-        p.reject(
-          new StagehandError(
-            "TIMEOUT",
-            `${p.command.type} ${p.command.id} on ${r.info.nodeId} got no result within ${p.timeoutMs}ms`,
-          ),
-        );
-        this.pump(r);
-      }, p.timeoutMs);
+    this.armTimer(r, p);
+  }
+
+  private armTimer(r: NodeRecord, p: PendingCommand): void {
+    if (p.timer) clearTimeout(p.timer);
+    p.timer = null;
+    const waitingForStart = p.startGraceMs > 0 && !p.started;
+    const ms = waitingForStart ? p.startGraceMs : p.timeoutMs;
+    if (!(ms > 0 && Number.isFinite(ms))) return;
+    p.timer = setTimeout(() => {
+      if (!r.inflight.delete(p.command.id)) return;
+      p.cleanup();
+      p.reject(
+        new StagehandError(
+          "TIMEOUT",
+          waitingForStart
+            ? `${p.command.type} ${p.command.id} was delivered to ${r.info.nodeId} but the node did not start it within ${ms}ms`
+            : `${p.command.type} ${p.command.id} on ${r.info.nodeId} got no result within ${ms}ms of starting`,
+        ),
+      );
+      this.pump(r);
+    }, ms);
+  }
+
+  /** The node reported it began a delivered command: its result timeout now runs from here. */
+  markStarted(nodeId: string, match: (cmd: Command) => boolean): void {
+    const r = this.nodes.get(nodeId);
+    if (!r) return;
+    for (const p of r.inflight.values()) {
+      if (p.started || !match(p.command)) continue;
+      p.started = true;
+      if (p.startGraceMs > 0) this.armTimer(r, p);
     }
   }
 
@@ -406,6 +433,8 @@ export class NodeRegistry {
       const p: PendingCommand = {
         command: { id, type, params },
         timeoutMs: opts.timeoutMs ?? 0,
+        startGraceMs: opts.startGraceMs ?? 0,
+        started: false,
         resolve,
         reject,
         timer: null,

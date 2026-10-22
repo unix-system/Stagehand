@@ -21,6 +21,8 @@ export interface LogRecord {
   nodeId: string;
   role: string;
   stepId: string | null;
+  /** Error matched the spec's `ignoreErrors`: it does not fail steps or `log.noErrors`. */
+  ignored?: boolean;
 }
 
 export interface StepRecord {

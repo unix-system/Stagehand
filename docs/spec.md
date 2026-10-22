@@ -17,6 +17,7 @@ It then validates action names, condition names, and parameters against `schema/
 | `session.reset` | `respawn \| hook \| none` | `respawn` | applied before a run in a reused session |
 | `timeout` | duration | `60s` | time limit for the full run (setup + steps + teardown) |
 | `failOnError` | boolean | `true` | any `error`-level Output on any node fails the active step |
+| `ignoreErrors` | list of Lua patterns | `[]` | `error` logs that match a pattern do not fail steps and do not count in `log.noErrors`. Use it for known asset errors and keep `failOnError` on |
 | `actors` | map name → `{ player: 1..8 }` | `p1..pN` | extra aliases; `p1..pN` always exist |
 | `vars` | map name → value | `{}` | referenced as `$name` |
 | `fragments` | map name → step[] | `{}` | named step lists for `use:` steps; take priority over shared fragments of the same name (see [Fragments](#fragments)) |

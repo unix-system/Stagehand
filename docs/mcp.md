@@ -188,6 +188,7 @@ By default, the call waits up to 90 seconds. It then returns the available repor
 | `teardown`? | object[] |  |
 | `timeout`? | string \| number | Time limit for the full run (default 60s) |
 | `failOnError`? | boolean | Fail the active step on any error-level Output (default true) |
+| `ignoreErrors`? | string[] | Lua patterns of known error logs that neither fail steps nor count in `log.noErrors` |
 | `name`? | string | Run name for the report (default adhoc) |
 | `wait`? | boolean \| duration | true/omitted = wait up to 90s; false = return the runId at once; a duration = that cap. Past the cap the partial report is returned and the run continues |
 

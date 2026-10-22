@@ -71,6 +71,8 @@ export interface Plan {
   session: NormalizedSession;
   timeoutMs: number;
   failOnError: boolean;
+  /** Lua patterns for error logs to ignore. */
+  ignoreErrors: string[];
   /** actor name -> playerIndex (p1..pN plus aliases). */
   actors: Record<string, number>;
   vars: Record<string, unknown>;

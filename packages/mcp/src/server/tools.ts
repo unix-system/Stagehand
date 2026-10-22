@@ -280,6 +280,7 @@ export function registerTools(server: McpServer, d: Daemon): void {
         teardown: z.array(z.record(z.string(), z.unknown())).optional(),
         timeout: duration.optional().describe("Whole-run budget (default 60s)"),
         failOnError: z.boolean().optional().describe("Fail the active step on any error-level Output (default true)"),
+        ignoreErrors: z.array(z.string().min(1)).optional().describe("Lua patterns of known error logs that neither fail steps nor count in log.noErrors"),
         name: z.string().optional().describe("Run name for the report (default adhoc)"),
         wait: waitArg.optional(),
       },
@@ -303,6 +304,7 @@ export function registerTools(server: McpServer, d: Daemon): void {
         if (a.teardown) spec.teardown = a.teardown;
         if (a.timeout !== undefined) spec.timeout = a.timeout;
         if (a.failOnError !== undefined) spec.failOnError = a.failOnError;
+        if (a.ignoreErrors) spec.ignoreErrors = a.ignoreErrors;
         // No mode/players given: run on the session that is live instead of defaulting to Run mode (which
         // would both reject `as: p1` and replace the live Play session).
         let note: string | undefined;

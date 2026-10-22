@@ -72,6 +72,17 @@ export function luaPatternToRegExp(pattern: string): RegExp {
   return new RegExp(out);
 }
 
+/** Compile `ignoreErrors` Lua patterns; an invalid pattern falls back to a literal substring match. */
+export function compileIgnore(patterns: string[]): RegExp[] {
+  return patterns.map((p) => {
+    try {
+      return luaPatternToRegExp(p);
+    } catch {
+      return new RegExp(p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    }
+  });
+}
+
 export interface LogEvalResult {
   ok: boolean;
   expected: unknown;
@@ -81,7 +92,7 @@ export interface LogEvalResult {
 
 export function evaluateLogCondition(name: string, params: Record<string, unknown>, logs: LogRecord[]): LogEvalResult {
   if (name === "log.noErrors") {
-    const errors = logs.filter((l) => l.level === "error");
+    const errors = logs.filter((l) => l.level === "error" && !l.ignored);
     return {
       ok: errors.length === 0,
       expected: { errors: 0 },

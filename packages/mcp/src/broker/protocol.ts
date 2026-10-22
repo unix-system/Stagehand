@@ -9,6 +9,8 @@ export const PORT_RANGE = 10;
 export const POLL_TIMEOUT_MS = 25_000;
 export const EVENT_FLUSH_MS = 50;
 export const DAEMON_TIMEOUT_SLACK_MS = 2_000;
+/** How long a node may take to start a delivered `run_segment` (it can be busy loading) before the daemon gives up. */
+export const SEGMENT_START_GRACE_MS = 120_000;
 export const NODE_EXPIRY_MS = 60_000;
 
 export type Role = "edit" | "server" | "client";

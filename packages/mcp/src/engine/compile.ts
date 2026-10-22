@@ -140,6 +140,7 @@ class Compiler {
         session: this.session,
         timeoutMs,
         failOnError: this.spec.failOnError ?? true,
+        ignoreErrors: this.spec.ignoreErrors ?? [],
         actors: { ...this.actors },
         vars: { ...this.vars },
         setup: phases.setup,

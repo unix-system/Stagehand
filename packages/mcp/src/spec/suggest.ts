@@ -13,6 +13,17 @@ const PARAM_ALIASES: Record<string, string> = {
   player: "as",
 };
 
+/** Known mistaken action/condition names (what authors type → what the catalog calls it). */
+const NAME_ALIASES: Record<string, string> = {
+  wait: "session.wait",
+  sleep: "session.wait",
+  "player.alive": "character.alive",
+  "player.spawned": "character.loaded",
+  "player.loaded": "character.loaded",
+  "player.hasTool": "character.hasTool",
+  "player.equipped": "character.hasTool",
+};
+
 /** Levenshtein distance between two strings. */
 export function levenshtein(a: string, b: string): number {
   const dp = Array.from({ length: b.length + 1 }, (_, j) => j);
@@ -44,6 +55,8 @@ export function closest(name: string, names: string[]): string | null {
 
 /** Suffix for an unknown catalog name: a typo fix, the namespace's entries, or a pointer to list_actions. */
 export function suggest(name: string, names: string[]): string {
+  const alias = NAME_ALIASES[name];
+  if (alias && names.includes(alias)) return ` — did you mean "${alias}"?`;
   const best = closest(name, names);
   if (best) return ` — did you mean "${best}"?`;
   const ns = name.split(".")[0];

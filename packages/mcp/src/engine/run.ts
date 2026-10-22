@@ -2,6 +2,7 @@
 import type { NodeInfo, NodeRegistry, RegistryEvent } from "../broker/nodes.js";
 import {
   DAEMON_TIMEOUT_SLACK_MS,
+  SEGMENT_START_GRACE_MS,
   type ErrorObject,
   type NodeEvent,
   type RunSegmentParams,
@@ -13,7 +14,7 @@ import type { Catalog } from "../spec/catalog.js";
 import type { Diagnostic, Step } from "../spec/types.js";
 import { formatDuration, isTruthy, substituteVars } from "../spec/values.js";
 import type { RunsStore } from "../store/runs.js";
-import { evaluateLogCondition } from "./logs.js";
+import { compileIgnore, evaluateLogCondition } from "./logs.js";
 import {
   type DaemonNode,
   type NodeTarget,
@@ -150,6 +151,10 @@ export class Run {
   private phaseActive = false;
   private dispatched = false;
   private readonly timeoutOverrideMs: number | undefined;
+  private ignoreErrors: RegExp[] = [];
+  private runTimer: NodeJS.Timeout | null = null;
+  private runDeadline = 0;
+  private readonly dispatchedAt = new Map<string, number>();
 
   private isCancelled(): boolean {
     return this.abortKind === "cancelled";
@@ -277,6 +282,7 @@ export class Run {
     }
     if (ev.runId !== this.id) return;
     if (ev.type.startsWith("segment.")) {
+      if (ev.type === "segment.started" && typeof ev.segmentId === "string") this.onSegmentStarted(node, ev.segmentId);
       this.emit(ev.type, { runId: this.id, segmentId: ev.segmentId, node: node.nodeId, status: ev.status });
       return;
     }
@@ -287,9 +293,10 @@ export class Run {
     switch (ev.type) {
       case "step.started":
         if (rec.status === "pending") rec.status = "running";
-        rec.startedAt = Date.now();
+        rec.startedAt ??= Date.now();
         this.lastStarted = rec.id;
-        this.stepEvent(rec, "step.started");
+        // Client events relay through the server and can trail the segment result: keep the log in order.
+        if (!this.emittedTerminal.has(rec.id)) this.stepEvent(rec, "step.started");
         return;
       case "step.passed":
         if (typeof ev.durationMs === "number") rec.durationMs = ev.durationMs;
@@ -346,6 +353,25 @@ export class Run {
     }
   };
 
+  /**
+   * The node began a segment: its result timeout runs from here, and the time it spent not starting
+   * (loading, busy) is not charged to the run budget.
+   */
+  private onSegmentStarted(node: NodeInfo, segmentId: string): void {
+    this.deps.registry.markStarted(node.nodeId, (c) => c.type === "run_segment" && (c.params as RunSegmentParams).segmentId === segmentId);
+    const at = this.dispatchedAt.get(segmentId);
+    if (at === undefined) return;
+    this.dispatchedAt.delete(segmentId);
+    this.extendRunTimer(Date.now() - at);
+  }
+
+  private extendRunTimer(ms: number): void {
+    if (!this.runTimer || ms <= 0) return;
+    clearTimeout(this.runTimer);
+    this.runDeadline += ms;
+    this.runTimer = setTimeout(() => this.abortRun("timeout"), Math.max(0, this.runDeadline - Date.now()));
+  }
+
   private onLog(node: NodeInfo, ev: NodeEvent): void {
     const level = ev.level === "error" || ev.level === "warn" ? ev.level : "info";
     const stepId = typeof ev.stepId === "string" && this.records.has(ev.stepId) ? ev.stepId : null;
@@ -357,9 +383,10 @@ export class Run {
       role: node.role === "client" ? `client#${node.playerIndex ?? "?"}` : node.role,
       stepId,
     };
+    if (level === "error" && this.ignoreErrors.some((re) => re.test(log.message))) log.ignored = true;
     this.logs.push(log);
-    this.emit("log", { level, message: log.message, node: node.nodeId, role: log.role, stepId });
-    if (level !== "error" || !this.plan?.failOnError || !this.phaseActive) return;
+    this.emit("log", { level, message: log.message, node: node.nodeId, role: log.role, stepId, ...(log.ignored ? { ignored: true } : {}) });
+    if (level !== "error" || log.ignored || !this.plan?.failOnError || !this.phaseActive) return;
     const target = stepId ?? this.activeStepId();
     const rec = target ? this.records.get(target) : undefined;
     if (!rec) {
@@ -455,7 +482,6 @@ export class Run {
     this.reporter.open();
     this.emit("run.started", { runId: this.id, name: this.name, steps: this.totalSteps, session: plan.session });
     const unsub = this.deps.registry.on(this.onRegistry);
-    let runTimer: NodeJS.Timeout | null = null;
     try {
       if (this.isCancelled()) return await this.finish("cancelled");
       try {
@@ -493,9 +519,11 @@ export class Run {
       this.plan = { ...re.plan, vars: plan.vars, timeoutMs: plan.timeoutMs };
       this.initRecords(this.plan);
       this.vars = { ...this.plan.vars };
+      this.ignoreErrors = compileIgnore(this.plan.ignoreErrors);
 
       const budget = this.timeoutOverrideMs ?? this.plan.timeoutMs;
-      runTimer = setTimeout(() => this.abortRun("timeout"), budget);
+      this.runDeadline = Date.now() + budget;
+      this.runTimer = setTimeout(() => this.abortRun("timeout"), budget);
       this.phaseActive = true;
 
       let ok = true;
@@ -514,8 +542,8 @@ export class Run {
         this.emit("phase.started", { phase: "steps" });
         await this.runList(p.steps, this.runCtrl.signal);
       } else this.skipNodes(p.steps, "aborted");
-      if (runTimer) clearTimeout(runTimer);
-      runTimer = null;
+      if (this.runTimer) clearTimeout(this.runTimer);
+      this.runTimer = null;
 
       // Teardown always runs (own budget, best effort: continues past failures).
       if (p.teardown.length) {
@@ -535,7 +563,8 @@ export class Run {
       this.infraError = StagehandError.from(e);
       return await this.finish("error");
     } finally {
-      if (runTimer) clearTimeout(runTimer);
+      if (this.runTimer) clearTimeout(this.runTimer);
+      this.runTimer = null;
       unsub();
     }
   }
@@ -664,9 +693,11 @@ export class Run {
     };
     const budget = seg.steps.reduce((a, s) => a + stepBudget(s), 0) + DAEMON_TIMEOUT_SLACK_MS;
     this.dispatched = true;
+    this.dispatchedAt.set(seg.id, Date.now());
     this.emit("segment.dispatched", { segmentId: seg.id, node: node.nodeId, target: targetKey(seg.target), steps: seg.steps.map((s) => s.id) });
     const sendP = this.deps.registry.send(node.nodeId, "run_segment", params, {
       timeoutMs: budget,
+      startGraceMs: SEGMENT_START_GRACE_MS,
       signal,
       abortQueuedOnly: true,
     });

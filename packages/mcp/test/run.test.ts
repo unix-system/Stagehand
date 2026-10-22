@@ -228,6 +228,16 @@ describe("runner: blue-team example end to end", () => {
     expect(r.logCounts.error).toBe(1);
   });
 
+  it("ignoreErrors keeps failOnError on for other errors but skips matching known noise", async () => {
+    h = await startHarness({ impl: blueWorld({ errorOnEquip: true }) });
+    const noisy = BLUE_TEAM.replace("tags: [smoke, combat]", "tags: [smoke, combat]\nignoreErrors: ['attempt to index nil']");
+    const r = await h.daemon.runs.start({ input: noisy }).done;
+    expect(r.status).toBe("passed");
+    expect(r.logCounts.error).toBeGreaterThan(0);
+    const other = BLUE_TEAM.replace("tags: [smoke, combat]", "tags: [smoke, combat]\nignoreErrors: ['unrelated']");
+    expect((await h.daemon.runs.start({ input: other }).done).status).toBe("failed");
+  });
+
   it("failOnError: false ignores error logs", async () => {
     h = await startHarness({ impl: blueWorld({ errorOnEquip: true }) });
     const r = await h.daemon.runs.start({ input: BLUE_TEAM.replace("tags: [smoke, combat]", "tags: [smoke, combat]\nfailOnError: false") }).done;

@@ -16,6 +16,8 @@ export interface PlaytestSpec {
   session?: SessionSpec;
   timeout?: string | number;
   failOnError?: boolean;
+  /** Lua patterns; error logs matching one are known noise: neither failOnError nor log.noErrors counts them. */
+  ignoreErrors?: string[];
   actors?: Record<string, { player: number }>;
   vars?: Record<string, unknown>;
   /** Named step sequences for `use:` steps (shadow shared fragments of the same name). */
