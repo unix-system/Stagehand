@@ -16,7 +16,11 @@ function Http.new(port: number)
 	return setmetatable({ port = port, baseUrl = "http://127.0.0.1:" .. tostring(port) .. "/v1" }, Http)
 end
 
+-- How many HttpService requests this DataModel's plugin made (`ping` reports it; a native node must show 0).
+Http.count = 0
+
 function Http:request(method: string, path: string, body: any?): (number, any, string?)
+	Http.count += 1
 	local hs = Env.service("HttpService")
 	if not hs then
 		return 0, nil, "HttpService unavailable"

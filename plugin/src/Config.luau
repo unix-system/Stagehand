@@ -8,6 +8,14 @@ return {
 	SETTING_SESSION = "Stagehand.Session",
 	SETTING_SESSION_PORT = "Stagehand.SessionPort",
 	SETTING_PORT = "Stagehand.Port",
+	-- Transport (docs/plugin.md "Transports"): native = the roblox-assistant plugin channel only (no HTTP at
+	-- all), http = HttpService against the daemon broker only, auto = native when the bridge's observer
+	-- registers within NATIVE_READY_WAIT seconds, else HTTP. Chosen once per plugin load.
+	SETTING_TRANSPORT = "Stagehand.Transport",
+	TRANSPORT = "auto",
+	NATIVE_READY_WAIT = 6,
+	-- Seconds a playtest DataModel waits for its connection to the Edit DataModel.
+	PEER_WAIT = 10,
 	-- Client nodes relay through the server node over a RemoteFunction (Transport/Remote): in a
 	-- Studio play client HttpService errors "Http requests can only be executed by game server".
 	USE_REMOTE_RELAY = true,

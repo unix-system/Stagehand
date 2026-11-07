@@ -2,16 +2,8 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { type NodeRegistry } from "./nodes.js";
-import {
-  attachRequestSchema,
-  BROKER_VERSION,
-  eventsRequestSchema,
-  type NodeEvent,
-  PORT_RANGE,
-  PROTOCOL_VERSION,
-  resultRequestSchema,
-  StagehandError,
-} from "./protocol.js";
+import { BROKER_VERSION, PORT_RANGE, StagehandError } from "./protocol.js";
+import { badRequest, errorOutcome, handleNodeRequest } from "./rpc.js";
 
 const MAX_BODY = 8 * 1024 * 1024;
 
@@ -119,15 +111,12 @@ export class BrokerServer {
       switch (route) {
         case "GET /v1/health":
           return sendJson(res, 200, this.health());
-        case "POST /v1/attach": {
+        case "POST /v1/attach":
+        case "POST /v1/result":
+        case "POST /v1/events": {
           const body = await readJson(req);
-          const parsed = attachRequestSchema.safeParse(body);
-          if (!parsed.success) throw badRequest(`invalid attach body: ${parsed.error.message}`);
-          if (parsed.data.protocolVersion !== PROTOCOL_VERSION)
-            throw badRequest(`protocolVersion ${parsed.data.protocolVersion} not supported (broker speaks ${PROTOCOL_VERSION})`);
-          const out = this.registry.attach(parsed.data);
-          this.opts.log?.(`attach ${out.nodeId} role=${parsed.data.role} session=${parsed.data.sessionId ?? "-"}`);
-          return sendJson(res, 200, out);
+          const out = handleNodeRequest(this.registry, "POST", url.pathname.replace(/^\/v1/, ""), body, undefined, this.opts.log);
+          return sendJson(res, out.status, out.data);
         }
         case "GET /v1/poll": {
           const nodeId = url.searchParams.get("node");
@@ -155,39 +144,14 @@ export class BrokerServer {
           });
           return;
         }
-        case "POST /v1/result": {
-          const body = await readJson(req);
-          const parsed = resultRequestSchema.safeParse(body);
-          if (!parsed.success) throw badRequest(`invalid result body: ${parsed.error.message}`);
-          this.registry.result(parsed.data);
-          return sendJson(res, 200, { ok: true });
-        }
-        case "POST /v1/events": {
-          const body = await readJson(req);
-          const parsed = eventsRequestSchema.safeParse(body);
-          if (!parsed.success) throw badRequest(`invalid events body: ${parsed.error.message}`);
-          const ack = this.registry.events(parsed.data.node, parsed.data.events as NodeEvent[]);
-          return sendJson(res, 200, { ack });
-        }
         default:
           return sendJson(res, 404, { error: { code: "BAD_REQUEST", message: `no route ${route}` } });
       }
     } catch (err) {
-      const e = StagehandError.from(err);
-      const status =
-        e.code === "UNKNOWN_NODE"
-          ? 410
-          : (e.details as { httpStatus?: number } | undefined)?.httpStatus ??
-            (e.code === "BAD_REQUEST" ? 400 : 500);
-      const obj = e.toObject();
-      if ((obj.details as { httpStatus?: number } | undefined)?.httpStatus) delete obj.details;
-      return sendJson(res, status, { error: obj });
+      const out = errorOutcome(err);
+      return sendJson(res, out.status, out.data);
     }
   }
-}
-
-function badRequest(message: string): StagehandError {
-  return new StagehandError("BAD_REQUEST", message);
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {

@@ -60,6 +60,14 @@ Luau tools install via GitHub release binaries (versions pinned in ci.yml); `car
 
 ## Gotchas
 
+- Native transport (`docs/protocol.md#native-transport`): `packages/mcp/src/broker/native/*` (daemon) and
+  `plugin/src/Transport/{Native,Link,Peer,Framing,PluginChannel}.luau` (plugin). `PluginChannel.luau` is a copy of
+  the roblox-assistant SDK; the daemon loads `rml-assistant-bridge/plugin-channels` at runtime (not a package
+  dependency, so CI needs no sibling checkout). Its message layout is a contract between both sides.
+- Lune `task.spawn` runs synchronously: any `coroutine.yield` waiter must tolerate its wake-up arriving before
+  it yields (see `Hub:request`, `Peer:_roundTrip`).
+- `stylua` run over a CRLF checkout rewrites every file's line endings (`git diff --ignore-cr-at-eol` shows the real diff).
+
 - Nothing has been verified inside real Roblox Studio yet. `docs/architecture.md` ends with the Phase 0
   spike checklist (plugin loading in client DataModels, `GetTestArgs` from plugin context, localhost HTTP
   permission prompt, VirtualInput, `EndTest` teardown). If a Studio API misbehaves, start in

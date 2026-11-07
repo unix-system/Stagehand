@@ -111,6 +111,11 @@ function waitForRunEvent(run: Run, ms: number): Promise<void> {
 function nodeHint(d: Daemon): string | undefined {
   if (d.brokerError) return d.brokerError;
   const edits = d.registry.edits();
+  if (edits.length === 0 && d.transport === "native") {
+    return d.nativeError
+      ? `Native transport unavailable: ${d.nativeError}`
+      : "No Roblox Studio edit node is attached over the native channel. Open the place in a Studio with the roblox-assistant bridge installed and the Stagehand plugin enabled (see transport.native for per-process state).";
+  }
   if (edits.length === 0) return "No Roblox Studio edit node is attached. Open the place in Studio with the Stagehand plugin installed and enabled (the plugin scans ports 45491-45500; set Stagehand.Port if the daemon runs elsewhere).";
   if (edits.length > 1) {
     const chosen = edits.find((e) => e.selected);
@@ -135,13 +140,14 @@ export function registerTools(server: McpServer, d: Daemon): void {
       const live = d.catalog.entries().filter((e) => e.name.startsWith("game.")).map((e) => e.name);
       const launcher = await d.sessions.launcherStatus();
       const studioTest = launcher?.current ?? null;
-      const ours = studioTest ? studioTest.port === d.sessions.port || d.sessions.endedIds().has(studioTest.sessionId) : false;
+      const ours = studioTest ? d.sessions.ownsLauncher(studioTest) || d.sessions.endedIds().has(studioTest.sessionId) : false;
       const tracked = !!(studioTest && cur && cur.sessionId === studioTest.sessionId && cur.state !== "ended");
       let hint = nodeHint(d) ?? null;
       if (studioTest && ours && !tracked) hint ??= `Studio is still running our ${studioTest.mode} session ${studioTest.sessionId} that this daemon lost track of; stop_session ends it (or Stop in Studio).`;
-      else if (studioTest && !ours) hint ??= `Studio is running test session ${studioTest.sessionId} for the daemon on port ${studioTest.port}; this daemon cannot launch until it ends.`;
+      else if (studioTest && !ours) hint ??= `Studio is running test session ${studioTest.sessionId} for the daemon on ${studioTest.route ? `route ${studioTest.route}` : `port ${studioTest.port}`}; this daemon cannot launch until it ends.`;
       return json({
-        broker: { port: d.broker.port, listening: !d.brokerError, error: d.brokerError },
+        broker: { port: d.broker.port, listening: !d.brokerError && d.transport !== "native", error: d.brokerError },
+        transport: { mode: d.transport, route: d.route, native: d.nativeStatus(), nativeError: d.nativeError },
         root: d.root,
         place: d.place,
         studios: d.registry.edits().map((e) => ({ nodeId: e.nodeId, placeId: e.placeId, placeName: e.placeName, selected: e.selected })),

@@ -7,6 +7,7 @@ require("./Conditions.spec")
 require("./Registry.spec")
 require("./Runner.spec")
 require("./Node.spec")
+require("./Native.spec")
 require("./Motion.spec")
 require("./ProgressModel.spec")
 

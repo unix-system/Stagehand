@@ -6,13 +6,14 @@
 	launch_session: write plugin settings Stagehand.Session / Stagehand.SessionPort (fallback channel
 	for nodes that cannot read GetTestArgs), then in a new thread call ExecuteRunModeAsync /
 	ExecutePlayModeAsync / ExecuteMultiplayerTestAsync(players, args) with
-	args = { stagehand = { sessionId, port, mode, players } }, where port is the port of the daemon
-	whose edit node received the command, so the session's nodes attach to that daemon only.
+	args = { stagehand = { sessionId, port, route, mode, players } }, where port (HTTP) or route (native) names
+	the daemon whose edit node received the command, so the session's nodes attach to that daemon only. The
+	native hub validates every runtime attach against this pending launch (Transport/Native).
 	Execute*Async yields until EndTest; the settings are cleared afterwards.
 
 	Run mode simulates inside the edit DataModel (no new DataModel, so no plugin reload): when the
-	edit DataModel starts running for a "run" launch, `onRunModeStarted(sessionId, transport)` lets
-	init start an in-process server node on the launching node's transport.
+	edit DataModel starts running for a "run" launch, `onRunModeStarted(sessionId, owner)` lets
+	init start an in-process server node on the launching node's transport (`owner.transport`).
 ]]
 
 local Env = require(script.Parent.Env)
@@ -24,12 +25,13 @@ Launcher.__index = Launcher
 
 Launcher.SETTING = "Stagehand.Session"
 Launcher.SETTING_PORT = "Stagehand.SessionPort"
+Launcher.SETTING_ROUTE = "Stagehand.SessionRoute"
 Launcher.STOP_GRACE = 20 -- seconds to queue behind a stopping test before launch_session fails
 Launcher.BREATHER = 1 -- seconds Studio is left alone after a test ends before the next one starts
 
 function Launcher.new(opts: {
 	plugin: any,
-	onRunModeStarted: ((string, any) -> ())?,
+	onRunModeStarted: ((string, { [string]: any }) -> ())?,
 	onSessionEnded: ((string, boolean, any) -> ())?,
 })
 	return setmetatable({
@@ -43,24 +45,30 @@ function Launcher.new(opts: {
 	}, Launcher)
 end
 
-function Launcher:_setSetting(sessionId: any, port: any)
+function Launcher:_setSetting(sessionId: any, port: any, route: any)
 	if self.plugin then
 		pcall(function()
 			self.plugin:SetSetting(Launcher.SETTING, sessionId)
 			self.plugin:SetSetting(Launcher.SETTING_PORT, port)
+			self.plugin:SetSetting(Launcher.SETTING_ROUTE, route)
 		end)
 	end
 end
 
---- `port`/`transport` belong to the edit node that received the command (= the launching daemon).
-function Launcher:launch(params: { [string]: any }, port: number?, transport: any?): any
+--- `owner` belongs to the edit node that received the command (= the launching daemon):
+---   { port, transport }   an HTTP daemon (the session's nodes attach to that port)
+---   { route, transport }  a native daemon (the session's nodes reach it through this Edit DataModel's channel)
+function Launcher:launch(params: { [string]: any }, owner: { [string]: any }): any
 	local sessionId, mode = params.sessionId, params.mode
 	local players = tonumber(params.players) or 0
+	local port, route = owner.port, owner.route
+	-- how the launching daemon is named in messages
+	local who = if route then "route " .. tostring(route) else "port " .. tostring(port)
 	if type(sessionId) ~= "string" or sessionId == "" then
 		Errors.throw("BAD_PARAMS", "launch_session needs sessionId")
 	end
-	if type(port) ~= "number" then
-		Errors.throw("BAD_PARAMS", "launch_session needs the launching daemon's port")
+	if type(port) ~= "number" and type(route) ~= "string" then
+		Errors.throw("BAD_PARAMS", "launch_session needs the launching daemon's port or route")
 	end
 	if mode ~= "run" and mode ~= "play" and mode ~= "multiplayer" then
 		Errors.throw("BAD_PARAMS", "mode must be run | play | multiplayer")
@@ -95,8 +103,10 @@ function Launcher:launch(params: { [string]: any }, port: number?, transport: an
 			"SESSION_ERROR",
 			"Studio is already running test session "
 				.. self.current.sessionId
-				.. " for the daemon on port "
-				.. tostring(self.current.port)
+				.. " for the daemon on "
+				.. (if self.current.route
+					then "route " .. tostring(self.current.route)
+					else "port " .. tostring(self.current.port))
 				.. "; stop it from that daemon (stop_session) or in Studio"
 		)
 	end
@@ -104,10 +114,15 @@ function Launcher:launch(params: { [string]: any }, port: number?, transport: an
 		Errors.throw("SESSION_ERROR", "Studio is already running a test; stop it first")
 	end
 
-	self:_setSetting(sessionId, port)
-	local args = { stagehand = { sessionId = sessionId, port = port, mode = mode, players = players } }
-	self.current = { sessionId = sessionId, mode = mode, players = players, port = port, startedAt = os.time() }
+	self:_setSetting(sessionId, port, route)
+	-- Only non-secret routing identifiers travel in the test args (never a daemon credential).
+	local args = {
+		stagehand = { sessionId = sessionId, port = port or 0, route = route, mode = mode, players = players },
+	}
+	self.current =
+		{ sessionId = sessionId, mode = mode, players = players, port = port, route = route, startedAt = os.time() }
 	self.changed:Fire()
+	print("[Stagehand] launching " .. mode .. " session " .. sessionId .. " for the daemon on " .. who)
 
 	-- defer, not spawn, so the handler returns `accepted` before Execute*Async runs at all: it may not
 	-- yield promptly (a launch right after a stop once produced no result for 15 s).
@@ -128,7 +143,7 @@ function Launcher:launch(params: { [string]: any }, port: number?, transport: an
 			local t0 = os.clock()
 			while self.current and self.current.sessionId == sessionId and os.clock() - t0 < 15 do
 				if studioRunning() then
-					self.onRunModeStarted(sessionId, transport)
+					self.onRunModeStarted(sessionId, owner)
 					return
 				end
 				task.wait(0.1)

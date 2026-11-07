@@ -179,7 +179,7 @@ A failed step is **not** a command error: `run_segment` returns `ok:true` with `
 | `end_session` | server (edit fallback) | `{ "sessionId": string, "result"?: "passed" \| "failed", "abandon"?: boolean }` | `{ "ended": boolean, "via": "EndTest" \| "RunService.Stop", "reason"?: string, "abandoned"?: boolean }` — the edit fallback answers `ended: false` with a `reason` for a Play/multiplayer test, which `RunService:Stop()` cannot end. `abandon` (edit only): the daemon gave up on a launch whose server node never attached; the Launcher forgets that session (`current` → `null`, `last.result` = `"abandoned: …"`) so the next `launch_session` is not refused for a test with no confirmed start |
 | `launcher_status` | edit | `{}` | `{ "current": { sessionId, mode, players, port, startedAt } \| null, "last": { sessionId, ok, result, endedAt, elapsedMs } \| null }` — the shared Launcher's active Studio test (any daemon's test) |
 | `add_players` | server | `{ "count": 1..7 }` | `{ "requested": 1 }` |
-| `ping` | any | `{}` | `{ "pong": true, "t": 1234.5 }` |
+| `ping` | any | `{}` | `{ "pong": true, "t": 1234.5, "transport": "native", "httpRequests": 0 }` (`transport` and `httpRequests` — HttpService requests made by this DataModel's plugin — tell a native node from an HTTP one) |
 | `progress` | edit, client | Progress snapshot (below) | `{}` |
 
 The `progress` command updates the **Stagehand Progress** widget. The daemon sends snapshots to the newest edit node and each client in the session.
@@ -429,6 +429,80 @@ With `failOnError: true` the daemon fails the active step on any `log` with `lev
 ```
 
 Session `state` ∈ `launching | ready | resetting | ending | ended`. The daemon removes a node after 60 s without a poll.
+
+## Native transport {#native-transport}
+
+The HTTP endpoints above are one carrier of this protocol. The **native transport** carries the same
+`attach`, `result` and `events` requests and the same commands over the Studio plugin channel of the
+roblox-assistant bridge (`rml-assistant-bridge/plugin-channels`, Windows Studio 0.746, bridge capability
+`pluginChannelsV1`). Nothing in a command, result, event or step changes; only delivery does.
+
+```text
+daemon ⇄ authenticated pipe (one per daemon per Edit PID) ⇄ bridge channel store
+       ⇄ Edit plugin endpoint "stagehand" ⇄ PluginConnectionService ⇄ server / client plugin
+```
+
+**Selection.** `--transport native|http|auto` on the daemon (default `auto`; `STAGEHAND_TRANSPORT`), and the
+plugin setting `Stagehand.Transport` / `Config.TRANSPORT`. `http` serves only the broker; `native` runs no
+broker at all and the plugin issues no HTTP request of any kind (no health scan, attach, poll, event flush or
+result POST); `auto` runs both, and the plugin picks one route for the whole load: native when the observer
+registers the endpoint within `Config.NATIVE_READY_WAIT` (6 s), else HTTP. A playtest DataModel follows the
+route in its test args and, in `auto`, falls back to HTTP when the Edit DataModel has no native hub.
+
+**Ownership and routing.** Each daemon has a random `route` id (`r` + 10 hex). It opens the session
+`stagehand-<route>` on the Edit plugin's endpoint; different daemons get different channel handles even for
+identical keys. Test args carry only non-secret identifiers: `{ sessionId, port, route, mode, players }`.
+The resume credential never leaves the daemon. The Edit plugin binds each `Test` connection once, validates a
+runtime's `/attach` against a pending launch (`launcher.current` for that route, or a session the daemon
+announced with `expect`), rejects a second server for one session, and forwards on the launching daemon's
+link only. Commands reach a peer through its immutable `TargetId` mapping (node id → connection).
+
+**Messages.** One JSON object per channel message (UTF-8, ≤ 1 MiB; larger ones are chunked, below). `t` names
+the type.
+
+| Direction | `t` | Fields | Meaning |
+|---|---|---|---|
+| daemon → plugin | `hello` | `v`, `route`, `version` | first message; the plugin answers `welcome` and creates the Edit node for this daemon |
+| daemon → plugin | `res` | `rid`, `status`, `data`, `node?` | reply to a `req`; for a commit-acknowledged request only sent when it failed with `410`/`5xx` (the node re-attaches) |
+| daemon → plugin | `cmd` | `node`, `command {id,type,params}` | push a command to a node (cancellation takes priority) |
+| daemon → plugin | `expect` | `sessionId`, `mode`, `players` | a test launched by something else (attach mode) is coming |
+| daemon → plugin | `bye` | `reason` | closing |
+| plugin → daemon | `welcome` | `v`, `version`, `placeId`, `placeName` | answer to `hello` |
+| plugin → daemon | `req` | `rid`, `method`, `path`, `body` (JSON text), `ack`, `node?` | `POST /attach` (`ack:"reply"`), `/result`, `/events` (`ack:"commit"`) |
+| plugin → daemon | `gone` | `node`, `reason` | a peer DataModel vanished or could not be reached; the daemon drops the node and its in-flight commands fail with "interrupted, outcome unknown" |
+| both | `chunk` | `x`, `i`, `n`, `h`, `d` | see below |
+
+Node ids are daemon-assigned. A `req` for a node the session did not attach is refused with `410`. Command ids are
+`<route>.c_<n>`, unique per daemon, so a redelivery is never ambiguous.
+
+**Ordering and durability.** Per direction and per channel handle, sequence numbers start at 1. A sender
+allocates a sequence once, keeps the exact bytes, and sends the next message only after the receipt for the
+current one. A timeout leaves delivery uncertain: the same bytes are retried (an identical retry of the latest
+sequence returns the original receipt; a gap, changed payload or retry behind it fails, which ends the link).
+The receiver reads from a byte cursor and moves it only after applying the message; a lost pipe reconnects with
+the retained credential, verifies the bridge `instance`, re-opens the same session and reads from the old cursor.
+Results and cancellation go before events and logs, but never pre-empt a send in flight.
+
+**Commit acknowledgement.** A producer's `result`/`events` request is acknowledged once the channel *committed*
+it, not when an intermediate Edit relay merely received it. A play client keeps retrying its result until that
+acknowledgement, so a result sent right before the playtest shuts down is not lost. `end_session` commits its
+result before `EndTest` runs. The Node keeps each command's outcome by id: a redelivered command is answered
+from it and never runs twice.
+
+**Chunking.** A logical message larger than 512 KiB travels as ordered chunks
+`{t:"chunk", x:transferId, i:index (from 0), n:count, h:sha1(full text), d:piece}` of ≤ 128 KiB. The receiver
+reassembles in order, verifies `h`, and only then handles the message; the sender's request completes after the
+final chunk is committed. Events are batched below 200 KiB by encoded size.
+
+**Liveness.** Native nodes never expire by poll. They live while their link does: a dropped pipe keeps nodes for
+a grace period (30 s) while the daemon reconnects; after it, a different bridge `instance` (Studio restarted), a
+replaced plugin endpoint generation (plugin reload), a closed or conflicting channel, or a `gone` message, the
+nodes are detached and their in-flight commands rejected with `SESSION_ERROR` ("… interrupted, outcome unknown").
+Outcomes committed earlier are kept.
+
+**Status.** `stagehand_status` reports `transport` (mode, route) and, per Edit PID: state, bridge instance,
+endpoint generation, handle, sent sequence, inbound cursor, send backlog, nodes and last error. Credentials are
+never shown.
 
 ## Error object
 

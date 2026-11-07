@@ -76,7 +76,7 @@ export const attachRequestSchema = z.object({
   userId: z.number().int().nullable().optional().transform((v) => v ?? null),
   playerIndex: z.null().optional(),
   pluginVersion: z.string(),
-  transport: z.enum(["http", "remote"]).optional().default("http"),
+  transport: z.enum(["http", "remote", "native"]).optional().default("http"),
   instanceId: z.string().nullable().optional().transform((v) => v ?? null),
 });
 export type AttachRequest = z.infer<typeof attachRequestSchema>;

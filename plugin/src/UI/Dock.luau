@@ -36,8 +36,17 @@ local function label(parent, name: string, order: number, height: number?): Text
 end
 
 --- `nodes`: every edit node of this DataModel (one per daemon port, see init.server.luau).
-function Dock.new(plugin: Plugin, nodes: { any }, launcher: any, basePort: number)
-	local self = setmetatable({ nodes = nodes, launcher = launcher, basePort = basePort, lines = 0 }, Dock)
+--- `info`: { mode = "http" | "native" | "auto", count = scanned HTTP ports, hub = native Hub? }. Native edit
+--- nodes appear and disappear with daemon sessions (Dock:addNode); `nodes` is that live list.
+function Dock.new(plugin: Plugin, nodes: { any }, launcher: any, basePort: number, transportInfo: { [string]: any }?)
+	local self = setmetatable({
+		nodes = nodes,
+		launcher = launcher,
+		basePort = basePort,
+		info = transportInfo or {},
+		lines = 0,
+		watching = {},
+	}, Dock)
 
 	local toolbar = plugin:CreateToolbar("Stagehand")
 	local button = toolbar:CreateButton("Stagehand", "Show the Stagehand dock (daemon status, live log)", Config.LOGO)
@@ -110,16 +119,8 @@ function Dock.new(plugin: Plugin, nodes: { any }, launcher: any, basePort: numbe
 	ll.Parent = log
 	self.log = log
 
-	for i, node in ipairs(nodes) do
-		node.statusChanged:Connect(function()
-			self:refresh()
-		end)
-		node.eventEmitted:Connect(function(e)
-			-- every node captures the same Output; show log lines from the first one only
-			if e.type ~= "log" or i == 1 then
-				self:onEvent(e, node)
-			end
-		end)
+	for _, node in ipairs(nodes) do
+		self:addNode(node)
 	end
 	if launcher then
 		launcher.changed:Connect(function()
@@ -128,6 +129,32 @@ function Dock.new(plugin: Plugin, nodes: { any }, launcher: any, basePort: numbe
 	end
 	self:refresh()
 	return self
+end
+
+function Dock:addNode(node: any)
+	if self.watching[node] then
+		return
+	end
+	self.watching[node] = true
+	node.statusChanged:Connect(function()
+		self:refresh()
+	end)
+	node.eventEmitted:Connect(function(e)
+		-- every node captures the same Output; show log lines from the first one only
+		if e.type ~= "log" or self.nodes[1] == node then
+			self:onEvent(e, node)
+		end
+	end)
+	self:refresh()
+end
+
+--- How a node's daemon is named: ":port" over HTTP, the transport label ("native") otherwise.
+local function daemonLabel(node: any): string
+	local t = node.transport
+	if t.port then
+		return ":" .. tostring(t.port)
+	end
+	return tostring(t.label or t.kind or "?")
 end
 
 function Dock:append(text: string, color: Color3?)
@@ -169,13 +196,27 @@ function Dock:refresh()
 	local stopped = 0
 	for _, node in ipairs(self.nodes) do
 		if node.state == "attached" then
-			table.insert(attached, ":" .. tostring(node.transport.port) .. " (" .. tostring(node.nodeId) .. ")")
+			table.insert(attached, daemonLabel(node) .. " (" .. tostring(node.nodeId) .. ")")
 		elseif node.state == "stopped" then
 			stopped += 1
 		end
 	end
 	local range = ":" .. self.basePort .. "–:" .. (self.basePort + #self.nodes - 1)
-	if #attached > 0 then
+	local hub = self.info.hub
+	if self.info.mode ~= "http" and hub then
+		-- native: no scanning; the state is the channel's
+		local st = hub:status()
+		if #attached > 0 then
+			self.status.Text = "Native: " .. table.concat(attached, ", ")
+			self.status.TextColor3 = Color3.fromRGB(90, 200, 120)
+		elseif st.ready then
+			self.status.Text = "Native: channel ready · waiting for a daemon"
+			self.status.TextColor3 = Color3.fromRGB(230, 180, 60)
+		else
+			self.status.Text = "Native: channel observer not registered (bridge installed?)"
+			self.status.TextColor3 = Color3.fromRGB(200, 90, 90)
+		end
+	elseif #attached > 0 then
 		self.status.Text = "Daemons: " .. table.concat(attached, ", ")
 		self.status.TextColor3 = Color3.fromRGB(90, 200, 120)
 	elseif stopped == #self.nodes then
@@ -236,7 +277,7 @@ function Dock:onEvent(e, node)
 	elseif t == "log" then
 		self:append(e.message, COLORS[e.level])
 	elseif t == "node.ready" then
-		self:append("attached to :" .. tostring(node.transport.port) .. " as " .. tostring(node.nodeId))
+		self:append("attached to " .. daemonLabel(node) .. " as " .. tostring(node.nodeId))
 	end
 end
 

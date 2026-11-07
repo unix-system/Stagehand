@@ -1,8 +1,9 @@
 // Wires broker, catalog, sessions, runner and stores together.
 import path from "node:path";
 import { BrokerServer } from "./broker/http.js";
+import { type ChannelSdk, loadChannelSdk, NativeBridge, type NativeStatus } from "./broker/native/bridge.js";
 import { NodeRegistry, type RegistryOptions } from "./broker/nodes.js";
-import { DEFAULT_PORT, PORT_RANGE } from "./broker/protocol.js";
+import { BROKER_VERSION, DEFAULT_PORT, PORT_RANGE } from "./broker/protocol.js";
 import { RunManager } from "./engine/run.js";
 import { SessionManager, type SessionManagerOptions } from "./engine/sessions.js";
 import { Catalog, type CatalogEntry } from "./spec/catalog.js";
@@ -20,8 +21,16 @@ export interface DaemonOptions {
   settleMs?: number;
   cancelGraceMs?: number;
   catalogTimeoutMs?: number;
+  /** `native` = Studio plugin channel only (no HTTP broker), `http` = HTTP broker only, `auto` = both (default). */
+  transport?: TransportMode;
+  /** Channel SDK override (tests); default is located by `loadChannelSdk`. */
+  channelSdk?: { sdk: ChannelSdk | null; error: string | null };
+  nativePollMs?: number;
+  nativeGraceMs?: number;
   log?: (msg: string) => void;
 }
+
+export type TransportMode = "native" | "http" | "auto";
 
 export class Daemon {
   readonly root: string;
@@ -33,21 +42,40 @@ export class Daemon {
   readonly tests: TestsStore;
   readonly runsStore: RunsStore;
   readonly place: string | null;
+  readonly transport: TransportMode;
+  /** Names this daemon in Studio test args and on native channels; stable for the process. */
+  readonly route: string;
+  native: NativeBridge | null = null;
+  nativeError: string | null = null;
   brokerError: string | null = null;
   private readonly catalogFetches = new Map<string, Promise<void>>();
   private readonly log: (msg: string) => void;
   private readonly catalogTimeoutMs: number;
+  private readonly opts: DaemonOptions;
 
   constructor(opts: DaemonOptions) {
+    this.opts = opts;
     this.root = path.resolve(opts.root);
     this.log = opts.log ?? ((m) => process.stderr.write(`[stagehand] ${m}\n`));
     this.catalogTimeoutMs = opts.catalogTimeoutMs ?? 5_000;
-    this.registry = new NodeRegistry(opts.registry);
+    // The CLI defaults to `auto`; embedding code (tests) gets the HTTP broker alone unless it asks for more.
+    this.transport = opts.transport ?? "http";
+    this.route = NativeBridge.newRoute();
+    this.registry = new NodeRegistry({
+      ...opts.registry,
+      idPrefix: opts.registry?.idPrefix ?? (this.transport === "http" ? undefined : this.route),
+    });
     this.place = opts.place?.trim() || null;
     this.registry.setPreferredPlace(this.place);
     this.catalog = Catalog.load();
     const port = opts.port ?? DEFAULT_PORT;
-    this.sessions = new SessionManager(this.registry, { ...opts.sessions, port, log: this.log });
+    this.sessions = new SessionManager(this.registry, {
+      ...opts.sessions,
+      port,
+      route: this.transport === "http" ? null : this.route,
+      announce: (sessionId, mode, players) => this.native?.announce(sessionId, mode, players),
+      log: this.log,
+    });
     this.tests = new TestsStore(this.root);
     this.runsStore = new RunsStore(this.root);
     this.runs = new RunManager({
@@ -81,7 +109,14 @@ export class Daemon {
     });
   }
 
+  /** Start the configured transports. Native failures are reported (stagehand_status) but never fatal in `auto`. */
   async start(): Promise<number> {
+    if (this.transport !== "http") await this.startNative();
+    if (this.transport === "native") {
+      // No HTTP broker at all: nothing listens, scans or polls over HttpService.
+      this.sessions.setPort(0);
+      return 0;
+    }
     try {
       const port = await this.broker.listen();
       this.sessions.setPort(port);
@@ -96,8 +131,31 @@ export class Daemon {
     }
   }
 
+  private async startNative(): Promise<void> {
+    const loaded = this.opts.channelSdk ?? (await loadChannelSdk());
+    this.nativeError = loaded.sdk ? null : loaded.error;
+    if (!loaded.sdk) this.log(`native transport unavailable: ${loaded.error}`);
+    this.native = new NativeBridge({
+      registry: this.registry,
+      route: this.route,
+      sdk: loaded.sdk satisfies ChannelSdk | null,
+      sdkError: loaded.error,
+      version: BROKER_VERSION,
+      log: this.log,
+      pollMs: this.opts.nativePollMs,
+      graceMs: this.opts.nativeGraceMs,
+    });
+    this.native.start();
+    if (loaded.sdk) this.log(`native transport on (route ${this.route})`);
+  }
+
+  nativeStatus(): NativeStatus | null {
+    return this.native?.status() ?? null;
+  }
+
   async stop(): Promise<void> {
     this.sessions.close();
+    await this.native?.stop();
     this.registry.close();
     await this.broker.close();
   }

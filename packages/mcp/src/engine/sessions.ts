@@ -51,6 +51,10 @@ export interface SessionHandle {
 
 export interface SessionManagerOptions {
   port: number;
+  /** Native route id of this daemon (null when only the HTTP broker is used). Travels in the test args. */
+  route?: string | null;
+  /** Native transport: tell the Edit plugins a session is expected (attach mode). */
+  announce?: (sessionId: string, mode: string, players: number) => void;
   /** How long an accepted launch may take to become ready (default 60000; multiplayer gets 1.5x). */
   launchTimeoutMs?: number;
   /**
@@ -82,7 +86,7 @@ export interface EndResult {
 
 /** What the shared Studio Launcher reports (launcher_status command). */
 export interface LauncherStatus {
-  current: { sessionId: string; mode: string; players: number; port: number; startedAt?: number } | null;
+  current: { sessionId: string; mode: string; players: number; port: number | null; route?: string | null; startedAt?: number } | null;
   last: { sessionId: string; ok: boolean; result?: string; endedAt?: number; elapsedMs?: number } | null;
 }
 
@@ -126,6 +130,17 @@ export class SessionManager {
     return this.opts.port;
   }
 
+  /** This daemon's native route id, if the native transport is in use. */
+  get route(): string | null {
+    return this.opts.route ?? null;
+  }
+
+  /** Does the shared Launcher's current test belong to this daemon (its native route, or its HTTP port)? */
+  ownsLauncher(cur: { port: number | null; route?: string | null }): boolean {
+    if (cur.route) return cur.route === this.opts.route;
+    return cur.port != null && cur.port === this.opts.port && this.opts.port !== 0;
+  }
+
   /** Record the port the broker actually bound (it may differ from the requested one, e.g. 0 or a range). */
   setPort(port: number): void {
     this.opts.port = port;
@@ -158,7 +173,7 @@ export class SessionManager {
     const cur = st?.current;
     if (!cur) return null;
     if (this.session && this.session.sessionId === cur.sessionId && this.session.state !== "ended") return null;
-    return cur.port === this.opts.port || this.endedIds().has(cur.sessionId) ? cur : null;
+    return this.ownsLauncher(cur) || this.endedIds().has(cur.sessionId) ? cur : null;
   }
 
   close(): void {
@@ -296,7 +311,7 @@ export class SessionManager {
     players: number;
     reused: boolean;
     state: SessionState;
-    testArgs: { stagehand: { sessionId: string; port: number; mode: string; players: number } };
+    testArgs: { stagehand: { sessionId: string; port: number; route?: string; mode: string; players: number } };
   }> {
     if (cfg.mode === "edit" || cfg.mode === "run")
       throw new StagehandError("BAD_PARAMS", "attach mode supports play and multiplayer; Run mode needs the plugin's own launcher (omit attach)");
@@ -311,7 +326,15 @@ export class SessionManager {
       players: s.players,
       reused,
       state: s.state,
-      testArgs: { stagehand: { sessionId: s.sessionId, port: this.opts.port, mode: s.mode, players: s.players } },
+      testArgs: {
+        stagehand: {
+          sessionId: s.sessionId,
+          port: this.opts.port,
+          ...(this.opts.route ? { route: this.opts.route } : {}),
+          mode: s.mode,
+          players: s.players,
+        },
+      },
     });
     let s = this.session;
     if (s && s.state !== "ended") {
@@ -337,6 +360,7 @@ export class SessionManager {
       endReason: null,
     };
     this.session = s;
+    this.opts.announce?.(sessionId, mode, cfg.players);
     this.log(`expecting externally launched ${mode} session ${sessionId} with ${cfg.players} player(s)`);
     return view(s, false);
   }
@@ -372,8 +396,8 @@ export class SessionManager {
       } catch (e) {
         // Studio still tearing down a test of OURS (just stopped, or left behind): wait for the edit node
         // to report it ended, then try once more. Another daemon's test is refused as before.
-        const m = /running test session (s_\w+) for the daemon on port (\d+)/.exec((e as Error).message ?? "");
-        const ours = m && (Number(m[2]) === this.opts.port || this.endedIds().has(m[1]!));
+        const m = /running test session (s_\w+) for the daemon on (?:port (\d+)|route (\w+))/.exec((e as Error).message ?? "");
+        const ours = m && ((m[3] ? m[3] === this.opts.route : Number(m[2]) === this.opts.port) || this.endedIds().has(m[1]!));
         if (!ours || o.signal?.aborted) throw e;
         o.onProgress?.(`Studio is still ending our previous test ${m[1]}; waiting for it`);
         await this.waitSessionEnded(new Set([m[1]!]), this.sessionEndWaitMs).done;

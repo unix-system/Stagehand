@@ -144,6 +144,35 @@ describe("Node", function()
 		task.wait(0.1)
 		Node.handlers.ping = original
 		eq(runs, 1)
+		-- the redelivery is answered from the stored outcome: same command id, same payload, no second run
+		truthy(#tr.results >= 1 and #tr.results <= 2, "results: " .. #tr.results)
+		for _, r in ipairs(tr.results) do
+			eq(r.commandId, "c_1")
+			eq(r.result.pong, true)
+		end
+	end)
+
+	it("a redelivery of a command still running posts only its own result", function()
+		Setup.world()
+		local tr = fakeTransport()
+		local node = Node.new({ role = "edit", transport = tr, version = "0.1.0" })
+		node.nodeId = "n_1"
+		local runs = 0
+		local original = Node.handlers.ping
+		Node.handlers.ping = function()
+			runs += 1
+			task.wait(0.15)
+			return { pong = true }
+		end
+		node:receive({ id = "c_1", type = "ping", params = {} })
+		task.wait(0.03)
+		node:receive({ id = "c_1", type = "ping", params = {} })
+		waitFor(function()
+			return #tr.results >= 1
+		end, 1)
+		task.wait(0.1)
+		Node.handlers.ping = original
+		eq(runs, 1)
 		eq(#tr.results, 1)
 	end)
 
@@ -174,8 +203,8 @@ describe("Node", function()
 			{ { id = "c_1", type = "launch_session", params = { sessionId = "s_9", mode = "play", players = 1 } } }
 		local got = nil
 		local launcher = {
-			launch = function(_self, params, port, transport)
-				got = { params = params, port = port, transport = transport }
+			launch = function(_self, params, owner)
+				got = { params = params, port = owner.port, transport = owner.transport }
 				return { accepted = true }
 			end,
 		}

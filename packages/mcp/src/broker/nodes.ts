@@ -25,7 +25,7 @@ export interface NodeInfo {
   userId: number | null;
   playerIndex: number | null;
   pluginVersion: string;
-  transport: "http" | "remote";
+  transport: "http" | "remote" | "native";
   instanceId: string | null;
   orphan: boolean;
   attachedAt: number;
@@ -42,6 +42,14 @@ interface PendingCommand {
   reject: (e: StagehandError) => void;
   timer: NodeJS.Timeout | null;
   cleanup: () => void;
+}
+
+/**
+ * Push delivery for a node that is not long-polling (native channel). `push` hands the command to the
+ * transport, which owns ordering, retry and durability; it only throws when the node can no longer be reached.
+ */
+export interface NodeSink {
+  push(nodeId: string, command: Command): void;
 }
 
 interface Waiter {
@@ -70,6 +78,7 @@ interface NodeRecord {
   receipts: Map<string, Receipt>;
   waiter: Waiter | null;
   lastSeq: number;
+  sink: NodeSink | null;
 }
 
 export type RegistryEvent =
@@ -102,6 +111,8 @@ export interface RegistryOptions {
   receiptTtlMs?: number;
   /** How often expiry is checked (ms). */
   sweepMs?: number;
+  /** Prefix for command ids; scopes them to one daemon (native routes) so a redelivery is never ambiguous. */
+  idPrefix?: string;
 }
 
 /** Commands that are not serialized per type: parallel branches on one node run their segments concurrently. */
@@ -120,8 +131,10 @@ export class NodeRegistry {
   private commandCounter = 0;
   private sweeper: NodeJS.Timeout | null = null;
   private preferredPlace: string | null = null;
+  private readonly idPrefix: string;
 
   constructor(opts: RegistryOptions = {}) {
+    this.idPrefix = opts.idPrefix ? `${opts.idPrefix}.` : "";
     this.receiptTtlMs = opts.receiptTtlMs ?? RECEIPT_TTL_MS;
     this.pollTimeoutMs = opts.pollTimeoutMs ?? POLL_TIMEOUT_MS;
     this.expiryMs = opts.expiryMs ?? NODE_EXPIRY_MS;
@@ -248,7 +261,7 @@ export class NodeRegistry {
 
   // ---- attach --------------------------------------------------------------
 
-  attach(req: AttachRequest): AttachResponse {
+  attach(req: AttachRequest, sink?: NodeSink): AttachResponse {
     const now = Date.now();
     // Re-attach key: instanceId when sent, else {role, sessionId, userId} or {role:"edit", placeId}.
     const prev = [...this.nodes.values()].find((r) => {
@@ -293,7 +306,16 @@ export class NodeRegistry {
       lastSeen: now,
       catalogHash: null,
     };
-    this.nodes.set(nodeId, { info, queue: [], inflight: new Map(), receipts: new Map(), waiter: null, lastSeq: 0 });
+    if (sink) info.transport = "native";
+    this.nodes.set(nodeId, {
+      info,
+      queue: [],
+      inflight: new Map(),
+      receipts: new Map(),
+      waiter: null,
+      lastSeq: 0,
+      sink: sink ?? null,
+    });
     this.emit({ kind: "attached", node: { ...info }, replaced });
     return {
       nodeId,
@@ -324,10 +346,19 @@ export class NodeRegistry {
       r.waiter.deliver(null);
       r.waiter = null;
     }
-    const err = new StagehandError(code, `node ${nodeId} (${r.info.role}) ${reason}`);
-    for (const p of [...r.queue, ...r.inflight.values()]) {
+    const base = `node ${nodeId} (${r.info.role}) ${reason}`;
+    // A pushed command may have run even though its node vanished: say so instead of implying a clean failure.
+    const delivered = r.sink
+      ? new StagehandError(code, `${base}; interrupted, outcome unknown`, { interrupted: true })
+      : null;
+    const err = new StagehandError(code, base);
+    for (const p of r.queue) {
       p.cleanup();
       p.reject(err);
+    }
+    for (const p of r.inflight.values()) {
+      p.cleanup();
+      p.reject(delivered ?? err);
     }
     r.queue = [];
     r.inflight.clear();
@@ -338,6 +369,7 @@ export class NodeRegistry {
     const now = Date.now();
     for (const r of [...this.nodes.values()]) {
       if (r.waiter) continue; // currently long-polling = alive
+      if (r.sink) continue; // native: liveness is the channel's, owned by the bridge
       if (now - r.info.lastSeen > this.expiryMs) this.detach(r.info.nodeId, "expired (no poll)");
     }
   }
@@ -395,6 +427,7 @@ export class NodeRegistry {
   }
 
   private pump(r: NodeRecord): void {
+    if (r.sink) return this.pushAll(r, r.sink);
     if (!r.waiter) return;
     const busy = new Set<CommandType>([...r.inflight.values()].map((p) => p.command.type));
     const idx = r.queue.findIndex((p) => CONCURRENT_TYPES.has(p.command.type) || !busy.has(p.command.type));
@@ -407,6 +440,29 @@ export class NodeRegistry {
     r.queue.splice(idx, 1);
     r.inflight.set(p.command.id, p);
     this.armTimer(r, p);
+  }
+
+  /** Native nodes: push every command the per-type serialization allows, immediately. */
+  private pushAll(r: NodeRecord, sink: NodeSink): void {
+    const busy = new Set<CommandType>([...r.inflight.values()].map((p) => p.command.type));
+    for (let i = 0; i < r.queue.length; ) {
+      const p = r.queue[i]!;
+      if (!CONCURRENT_TYPES.has(p.command.type) && busy.has(p.command.type)) {
+        i++;
+        continue;
+      }
+      try {
+        sink.push(r.info.nodeId, p.command);
+      } catch (e) {
+        // The route is gone; the bridge detaches the node, which rejects what is queued.
+        process.stderr.write(`[stagehand] push to ${r.info.nodeId} failed: ${String(e)}\n`);
+        return;
+      }
+      r.queue.splice(i, 1);
+      r.inflight.set(p.command.id, p);
+      busy.add(p.command.type);
+      this.armTimer(r, p);
+    }
   }
 
   private armTimer(r: NodeRecord, p: PendingCommand): void {
@@ -447,7 +503,7 @@ export class NodeRegistry {
     const r = this.nodes.get(nodeId);
     if (!r) return Promise.reject(new StagehandError("UNKNOWN_NODE", `node ${nodeId} is not attached`));
     if (opts.signal?.aborted) return Promise.reject(new StagehandError("CANCELLED", `${type} aborted`));
-    const id = `c_${++this.commandCounter}`;
+    const id = `${this.idPrefix}c_${++this.commandCounter}`;
     return new Promise<unknown>((resolve, reject) => {
       const onAbort = () => {
         const qi = r.queue.indexOf(p);

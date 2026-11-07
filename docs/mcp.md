@@ -54,6 +54,7 @@ Set the root with `--root`. The default is the daemon's working directory.
 | `--root <dir>` | project dir (tests in `<root>/playtests`, runs in `<root>/.stagehand/runs`; default cwd) |
 | `--port <n>` | start of the broker port range (default `$STAGEHAND_PORT` or 45491); the first free port in `n`..`n+9` is used |
 | `--place <id\|name>` | Studio instance to use when multiple instances are open: a placeId or a case-insensitive substring of the place name (default `$STAGEHAND_PLACE`, else the most recently attached Studio) |
+| `--transport <native\|http\|auto>` | how Studio reaches the daemon (default `$STAGEHAND_TRANSPORT`, else `auto`). `native` uses the roblox-assistant plugin channel only and starts no HTTP broker; `http` is the broker alone; `auto` serves both. The channel SDK is `rml-assistant-bridge/plugin-channels`, found as an installed package, via `RML_BRIDGE_SDK` (path to its `dist/src/plugin-channels.js`), or in the sibling `../roblox-assistant/assistant_bridge` checkout. See [protocol.md](protocol.md#native-transport). |
 | `--idle-timeout <dur>` | end idle Studio sessions after this long (default 120s; 0 = never) |
 | `--broker-only` | run only the HTTP broker (no MCP stdio), for debugging |
 

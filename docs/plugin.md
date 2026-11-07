@@ -39,6 +39,25 @@ Each MCP client runs a daemon on the next available port. Edit nodes attach to e
 Test server and client nodes connect only to the daemon that started their session.
 Studio runs one test at a time. A new launch fails until the current test ends.
 
+## Transports {#transports}
+
+| Setting `Stagehand.Transport` | Behavior |
+|---|---|
+| `auto` (default) | Native when the roblox-assistant bridge observer registers the plugin's channel endpoint within 6 s, otherwise HTTP. Decided once per plugin load. |
+| `native` | Plugin channel only. The plugin makes **no** HTTP request (no health scan, attach, poll, event flush or result POST) and no permission prompt appears. If the observer never registers, the dock says so and nothing else is attempted. |
+| `http` | The behavior described in "HTTP permission prompt". |
+
+Native needs Windows Studio 0.746.0.7461264 with the bridge package installed (close Studio, run
+`assistant_bridge/tools/install-bridge.ps1`, restart) and a daemon started with `--transport native` or `auto`. In
+native mode the Edit DataModel owns one channel session per daemon and relays the server and client DataModels
+of a test over `PluginConnectionService`; those DataModels need no HTTP access at all. Run mode on that build spawns
+a real server plugin peer and no client peers: the peer is preferred, and the in-process server node (used where Run
+simulates inside the edit DataModel) is only started when the Edit DataModel positively reports it is running, and
+is retired if a real server peer attaches. The dock shows `Native: …` instead of the scanned port range.
+
+The channel is a trusted-local transport: any installed plugin could impersonate Stagehand's endpoint. See the
+bridge's `STAGEHAND_TRANSPORT.md` and [protocol.md](protocol.md#native-transport).
+
 ## How nodes map to DataModels
 
 Studio loads plugins in each DataModel. One plugin installation can thus create multiple nodes:

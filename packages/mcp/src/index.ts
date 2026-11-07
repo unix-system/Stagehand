@@ -12,6 +12,8 @@ const HELP = `stagehand-mcp [options]
   --root <dir>          project dir (tests in <root>/playtests, runs in <root>/.stagehand/runs; default cwd)
   --port <n>            start of the broker port range (default $STAGEHAND_PORT or ${DEFAULT_PORT}); the first free of n..n+${PORT_RANGE - 1} is used
   --place <id|name>     Studio to drive when several are open: placeId or a substring of the place name (default $STAGEHAND_PLACE)
+  --transport <mode>    native | http | auto (default $STAGEHAND_TRANSPORT or auto): native = Studio plugin channel only,
+                        no HTTP broker; http = HTTP broker only; auto = both (the plugin picks one route per attachment)
   --idle-timeout <dur>  end idle Studio sessions after this long (default 120s; 0 = never)
   --broker-only         run only the HTTP broker (no MCP stdio), for debugging
   -h, --help
@@ -27,6 +29,7 @@ async function main(): Promise<void> {
       root: { type: "string" },
       port: { type: "string" },
       place: { type: "string" },
+      transport: { type: "string" },
       "allow-eval": { type: "boolean", default: false }, // removed with eval_lua; accepted and ignored so old configs still start
       "idle-timeout": { type: "string" },
       "broker-only": { type: "boolean", default: false },
@@ -40,9 +43,12 @@ async function main(): Promise<void> {
   }
   const port = Number(values.port ?? process.env.STAGEHAND_PORT ?? DEFAULT_PORT);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`invalid port ${values.port}`);
+  const transport = String(values.transport ?? process.env.STAGEHAND_TRANSPORT ?? "auto");
+  if (transport !== "native" && transport !== "http" && transport !== "auto") throw new Error(`invalid --transport ${transport} (native | http | auto)`);
   const daemon = new Daemon({
     root: values.root ?? process.cwd(),
     port,
+    transport,
     place: values.place ?? process.env.STAGEHAND_PLACE,
     sessions: values["idle-timeout"] !== undefined ? { idleTimeoutMs: parseDuration(numOrDur(values["idle-timeout"])) } : undefined,
   });

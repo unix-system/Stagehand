@@ -62,6 +62,8 @@ function Node.new(opts: { [string]: any })
 		version = opts.version or "0.1.0",
 		logCapture = opts.logCapture,
 		launcher = opts.launcher,
+		-- Who launches tests for this edit node: { port } for an HTTP daemon, { route, transport } for a native one.
+		owner = opts.owner,
 		-- Optional attach gate (edit nodes): `canAttach()` false = no daemon known on this transport, so wait
 		-- without sending requests; `onAttachFailed()` tells the owner the daemon went away.
 		canAttach = opts.canAttach,
@@ -84,6 +86,9 @@ function Node.new(opts: { [string]: any })
 		busy = {},
 		_seen = {},
 		_seenOrder = {},
+		-- Terminal outcome per command id ({ ok, payload }), kept so a redelivered command (a push retry after a
+		-- reconnect) is answered from here instead of running its handler twice.
+		_outcomes = {},
 		statusChanged = Signal.new(),
 		eventEmitted = Signal.new(),
 		_flushNow = Signal.new(),
@@ -134,11 +139,26 @@ function Node:emit(event: { [string]: any })
 	end
 end
 
+Node.MAX_BATCH_BYTES = 200 * 1024 -- native channel messages are capped at 1 MiB; batches stay far below
+
 function Node:_flushOnce(): boolean
 	if #self.queue == 0 or not self.nodeId then
 		return true
 	end
 	local batch = Json.array(table.clone(self.queue))
+	if self.transport.push then
+		-- batch by encoded size: always at least one event, so a huge event still goes out on its own
+		local size = 0
+		local count = 0
+		for i, e in ipairs(batch) do
+			size += #Json.encode(e)
+			if i > 1 and size > Node.MAX_BATCH_BYTES then
+				break
+			end
+			count = i
+		end
+		batch = Json.array(table.move(batch, 1, count, 1, {}))
+	end
 	local last = batch[#batch].seq
 	local status, data = self.transport:request("POST", "/events", { node = self.nodeId, events = batch })
 	if status == 200 then
@@ -163,6 +183,9 @@ function Node:_flushLoop(gen: number)
 		local ok = self:_flushOnce()
 		if #self.queue == 0 then
 			Conditions.waitForWake({ self._flushNow }, Node.FLUSH_INTERVAL, nil)
+		elseif ok and self.transport.push then
+			-- native: the next batch goes out as soon as this one committed
+			task.wait()
 		else
 			task.wait(if ok then Node.FLUSH_INTERVAL else 0.5)
 		end
@@ -259,6 +282,7 @@ function Node:_attachLoop(): boolean
 			-- command ids are per daemon process and restart after a daemon restart
 			self._seen = {}
 			self._seenOrder = {}
+			self._outcomes = {}
 			-- seq restarts at 1 per attach; unsent events are renumbered after node.ready
 			local pending = self.queue
 			self.seq = 0
@@ -299,7 +323,32 @@ function Node:_reattach(reason: string)
 	self.lastError = reason
 end
 
+--- Native transport: the daemon pushes commands, so there is nothing to poll. This only keeps the node
+--- attached (re-attaching when the daemon forgot it) until it is stopped.
+function Node:_pushLoop(gen: number)
+	local task = Env.task()
+	self.transport.onCommand = function(command)
+		self:receive(command)
+	end
+	self.transport.onNack = function(status, _data)
+		if status == 410 then
+			self:_reattach("daemon does not know this node")
+		end
+	end
+	while self.running and gen == self._generation do
+		if not self.nodeId then
+			if not self:_attachLoop() then
+				return
+			end
+		end
+		task.wait(0.25)
+	end
+end
+
 function Node:_pollLoop(gen: number)
+	if self.transport.push then
+		return self:_pushLoop(gen)
+	end
 	local task = Env.task()
 	local failures = 0
 	local firstFailure = nil
@@ -606,8 +655,14 @@ end
 
 local handlers = {}
 
-function handlers.ping(_self, _params)
-	return { pong = true, t = Env.clock() * 1000 }
+function handlers.ping(self, _params)
+	-- `transport` and `httpRequests` let a daemon verify a native node never touched HttpService.
+	return {
+		pong = true,
+		t = Env.clock() * 1000,
+		transport = self.transport.kind or "http",
+		httpRequests = require(script.Parent.Transport.Http).count,
+	}
 end
 
 function handlers.progress(self, params)
@@ -683,7 +738,7 @@ function handlers.launch_session(self, params)
 		Errors.throw("UNKNOWN_COMMAND", "launch_session is only supported by the edit node")
 	end
 	-- The session's nodes must attach to the daemon that asked, i.e. this node's port.
-	return self.launcher:launch(params or {}, self.transport.port, self.transport)
+	return self.launcher:launch(params or {}, self.owner or { port = self.transport.port, transport = self.transport })
 end
 
 function handlers.launcher_status(self, _params)
@@ -747,12 +802,22 @@ function Node:receive(command: any)
 	local id = command.id
 	if id ~= nil then
 		if self._seen[id] then
+			-- A redelivery (the daemon retried after a reconnect). Running it again could repeat a game action:
+			-- answer a finished command from its stored outcome, and let a running one post its own result.
+			local outcome = self._outcomes[id]
+			if outcome then
+				Env.task().spawn(function()
+					self:_postResult(id, outcome.ok, outcome.payload)
+				end)
+			end
 			return
 		end
 		self._seen[id] = true
 		table.insert(self._seenOrder, id)
 		if #self._seenOrder > Node.SEEN_LIMIT then
-			self._seen[table.remove(self._seenOrder, 1)] = nil
+			local old = table.remove(self._seenOrder, 1)
+			self._seen[old] = nil
+			self._outcomes[old] = nil
 		end
 	end
 	self._lastActivity = Env.clock()
@@ -787,12 +852,15 @@ function Node:_dispatch(command: any)
 			self.busy[kind] = nil
 		end
 		if ok then
+			self._outcomes[id] = { ok = true, payload = result }
+			-- the result is committed (native: acknowledged by the channel) before `after` tears anything down
 			self:_postResult(id, true, result)
 			if after then
 				task.spawn(after)
 			end
 		else
 			local e = Errors.from(result, if kind == "eval" then "LUA_ERROR" else "INTERNAL")
+			self._outcomes[id] = { ok = false, payload = e }
 			self:_postResult(id, false, e)
 		end
 	end)
