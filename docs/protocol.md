@@ -450,7 +450,6 @@ Session `state` ∈ `launching | ready | resetting | ending | ended`. The daemon
 | `ASSERTION_FAILED` | `expect` condition false |
 | `LUA_ERROR` | `lua` / `eval` code threw or failed to compile |
 | `SESSION_ERROR` | launch / end / add_players failed; set by the daemon when a node drops (expired, re-attached away, `session.ended`) while a command is active, or a session never becomes ready |
-| `EVAL_DISABLED` | `eval` while the daemon runs without `--allow-eval` (returned by the daemon, not nodes) |
 | `INTERNAL` | anything else |
 
 ## Shared shapes

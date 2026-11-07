@@ -10,7 +10,9 @@ export const SERVER_INSTRUCTIONS = `Stagehand runs declarative playtests (YAML) 
 Typical flow: stagehand_status -> list_actions -> inspect -> validate_test -> run_steps -> save_test -> run_test / run_suite.
 Failures report the failing step with reason, expected and actual values and the Output logs around it.
 Use Stagehand for repeatable tests, not one-off debugging: to run a snippet, read state or inspect instances once,
-use a Studio MCP (roblox-assistant, Roblox Studio MCP) instead of starting a session or calling eval_lua.`;
+use a Studio MCP (roblox-assistant: rml_execute_luau, rml_inspect_instances, studio_play_debug eval_server/eval_client)
+instead of starting a session. To let roblox-assistant start the playtest, call start_session with attach: true and pass the
+returned testArgs to studio_play_debug.`;
 
 export function createMcpServer(d: Daemon): McpServer {
   const server = new McpServer(

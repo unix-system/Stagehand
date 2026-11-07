@@ -15,7 +15,6 @@ export interface DaemonOptions {
   host?: string;
   /** Studio to drive when several are attached: placeId or a case-insensitive substring of the place name. */
   place?: string;
-  allowEval?: boolean;
   registry?: RegistryOptions;
   sessions?: Omit<SessionManagerOptions, "port" | "log">;
   settleMs?: number;
@@ -33,7 +32,6 @@ export class Daemon {
   readonly runs: RunManager;
   readonly tests: TestsStore;
   readonly runsStore: RunsStore;
-  readonly allowEval: boolean;
   readonly place: string | null;
   brokerError: string | null = null;
   private readonly catalogFetches = new Map<string, Promise<void>>();
@@ -43,7 +41,6 @@ export class Daemon {
   constructor(opts: DaemonOptions) {
     this.root = path.resolve(opts.root);
     this.log = opts.log ?? ((m) => process.stderr.write(`[stagehand] ${m}\n`));
-    this.allowEval = opts.allowEval ?? false;
     this.catalogTimeoutMs = opts.catalogTimeoutMs ?? 5_000;
     this.registry = new NodeRegistry(opts.registry);
     this.place = opts.place?.trim() || null;

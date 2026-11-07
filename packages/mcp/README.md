@@ -30,7 +30,6 @@ node attaches to the broker automatically (plugin setting `Stagehand.Port` must 
 
 ```sh
 npx stagehand-mcp --root .              # MCP over stdio + broker on 127.0.0.1:45491
-npx stagehand-mcp --root . --allow-eval # also enable the eval_lua tool
 npx stagehand-mcp --broker-only         # broker only, for debugging plugins (curl /v1/health)
 ```
 
@@ -38,7 +37,6 @@ npx stagehand-mcp --broker-only         # broker only, for debugging plugins (cu
 |---|---|---|
 | `--root <dir>` | cwd | project dir: tests in `<root>/playtests/*.playtest.yaml`, reports in `<root>/.stagehand/runs/<ts>-<name>/` |
 | `--port <n>` | `$STAGEHAND_PORT` or `45491` | broker port |
-| `--allow-eval` | off | enable `eval_lua` (arbitrary Luau in Studio) |
 | `--idle-timeout <dur>` | `120s` | end an idle reused Studio session (`0` = never) |
 
 Each run writes `events.ndjson`, `result.json` and `summary.md` under `.stagehand/runs/`.
@@ -79,8 +77,7 @@ port conflict (use `--port` / `STAGEHAND_PORT` and the matching plugin setting).
 | `run_test` / `run_suite` | run saved tests (by name / tag) |
 | `get_run` / `tail_run` / `cancel_run` | reports, event streaming, cancellation |
 | `list_tests` / `get_test` / `save_test` / `delete_test` | manage `playtests/` |
-| `start_session` / `stop_session` | keep a Studio session warm / end it |
-| `eval_lua` | run Luau on a node (requires `--allow-eval`) |
+| `start_session` / `stop_session` | keep a Studio session warm / end it; `attach: true` lets roblox-assistant start the test |
 
 Resources: `stagehand://catalog`, `stagehand://tests/{name}`, `stagehand://runs/latest`.
 Prompt: `write_playtest` (inspect → draft → validate_test → run_steps → save_test).

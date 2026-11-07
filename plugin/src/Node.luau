@@ -25,6 +25,8 @@ Node.PROTOCOL_VERSION = 1
 Node.FLUSH_INTERVAL = 0.05
 Node.SHORT_POLL_INTERVAL = 0.1 -- session nodes: re-poll delay when nothing is queued
 Node.ACTIVE_WINDOW = 3 -- seconds after a command/result during which session nodes poll at SHORT_POLL_INTERVAL
+Node.RELAY_SHORT_POLL_INTERVAL = 0.4 -- relayed (client) nodes share the server's HttpService budget
+Node.RESULT_RETRY_BUDGET = 10 -- seconds of retries for POST /result
 Node.IDLE_POLL_INTERVAL = 0.75 -- session nodes: re-poll delay once idle for ACTIVE_WINDOW
 Node.EDIT_ACTIVE_WINDOW = 30 -- seconds after a command/result during which edit nodes long-poll
 Node.EDIT_IDLE_POLL_INTERVAL = 2 -- edit nodes: short-poll delay once idle for EDIT_ACTIVE_WINDOW
@@ -324,7 +326,10 @@ function Node:_pollLoop(gen: number)
 				-- Fast while commands are flowing, slow when idle: all session nodes share one game server's
 				-- HttpService budget (500 requests/min), and 10 polls/s per node blew through it mid-run.
 				local idle = Env.clock() - (self._lastActivity or 0) > Node.ACTIVE_WINDOW
-				task.wait(if idle then Node.IDLE_POLL_INTERVAL else Node.SHORT_POLL_INTERVAL)
+				local active = if self.transport.kind == "remote"
+					then Node.RELAY_SHORT_POLL_INTERVAL
+					else Node.SHORT_POLL_INTERVAL
+				task.wait(if idle then Node.IDLE_POLL_INTERVAL else active)
 			end
 		elseif status == 410 then
 			self:_reattach("poll: unknown node")
@@ -406,15 +411,43 @@ function Node:_postResult(commandId: string, ok: boolean, payload: any)
 	end
 	self._lastActivity = Env.clock()
 	self._lastCommand = self._lastActivity
-	for attempt = 1, 3 do
-		local status = self.transport:request("POST", "/result", body)
+	-- Retry with backoff for ~RESULT_RETRY_BUDGET s (the broker waits much longer for a result): a busy game
+	-- server or a throttled HttpService fails single attempts, and a silently lost result times the step out.
+	local started = Env.clock()
+	local delay = 0.25
+	local attempt = 0
+	while true do
+		attempt += 1
+		local status, _, err = self.transport:request("POST", "/result", body)
 		if status == 200 or status == 404 then
 			return
 		elseif status == 410 then
 			self:_reattach("result: unknown node")
 			return
 		end
-		Env.task().wait(0.25 * attempt)
+		local elapsed = Env.clock() - started
+		Env.warn(
+			string.format(
+				"[Stagehand] POST /result for %s failed (attempt %d, status %s, %.1fs): %s",
+				tostring(commandId),
+				attempt,
+				tostring(status),
+				elapsed,
+				tostring(err)
+			)
+		)
+		if elapsed + delay > Node.RESULT_RETRY_BUDGET then
+			Env.warn(
+				"[Stagehand] giving up on the result of "
+					.. tostring(commandId)
+					.. " after "
+					.. attempt
+					.. " attempts; the daemon will time the command out"
+			)
+			return
+		end
+		Env.task().wait(delay)
+		delay = math.min(delay * 2, 2)
 	end
 end
 

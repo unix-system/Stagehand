@@ -29,7 +29,6 @@ export type ErrorCode =
   | "ASSERTION_FAILED"
   | "LUA_ERROR"
   | "SESSION_ERROR"
-  | "EVAL_DISABLED"
   | "INTERNAL";
 
 export interface ErrorObject {

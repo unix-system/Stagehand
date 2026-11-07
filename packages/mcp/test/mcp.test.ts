@@ -33,7 +33,7 @@ describe("MCP surface", () => {
     const c = await connect();
     const tools = (await c.listTools()).tools.map((t) => t.name).sort();
     expect(tools).toEqual(
-      ["cancel_run", "delete_test", "eval_lua", "get_run", "get_test", "inspect", "list_actions", "list_tests", "run_steps", "run_suite", "run_test", "save_test", "stagehand_status", "start_session", "stop_session", "tail_run", "validate_test"].sort(),
+      ["cancel_run", "delete_test", "get_run", "get_test", "inspect", "list_actions", "list_tests", "run_steps", "run_suite", "run_test", "save_test", "stagehand_status", "start_session", "stop_session", "tail_run", "validate_test"].sort(),
     );
     for (const t of (await c.listTools()).tools) expect((t.description ?? "").length, t.name).toBeGreaterThan(40);
     const prompts = (await c.listPrompts()).prompts.map((p) => p.name);
@@ -176,11 +176,8 @@ describe("MCP surface", () => {
     expect(missing.isError).toBe(true);
   });
 
-  it("eval_lua is gated by --allow-eval; inspect goes to the edit node", async () => {
+  it("inspect goes to the edit node", async () => {
     const c = await connect();
-    const ev = await c.callTool({ name: "eval_lua", arguments: { code: "return 1" } });
-    expect(ev.isError).toBe(true);
-    expect(textOf(ev)).toMatch(/EVAL_DISABLED/);
     h!.studio.edit.handlers.inspect = (p: any) => ({ nodes: [{ path: p.path, className: "DataModel", name: "game", attributes: {}, tags: [] }], truncated: false });
     const ins = JSON.parse(textOf(await c.callTool({ name: "inspect", arguments: { path: "ReplicatedStorage" } })));
     expect(ins).toMatchObject({ node: { role: "edit" }, nodes: [{ path: "ReplicatedStorage" }], truncated: false });
@@ -196,5 +193,27 @@ describe("MCP surface", () => {
     expect(s2).toMatchObject({ sessionId: s.sessionId, reused: true });
     const stop = JSON.parse(textOf(await c.callTool({ name: "stop_session", arguments: {} })));
     expect(stop).toMatchObject({ ended: true, via: "EndTest", sessionId: s.sessionId });
+  });
+
+  it("start_session attach returns testArgs, sends no launch_session and waits for external nodes", async () => {
+    const c = await connect();
+    await c.callTool({ name: "save_test", arguments: { name: "two", spec: "name: two\nsession: { players: 2 }\nsteps:\n  - { lua: \"return 1\" }\n" } });
+    const s = JSON.parse(textOf(await c.callTool({ name: "start_session", arguments: { players: 2, attach: true } })));
+    expect(s).toMatchObject({ mode: "multiplayer", players: 2, reused: false, state: "launching" });
+    expect(s.testArgs).toEqual({ stagehand: { sessionId: s.sessionId, port: h!.studio.port, mode: "multiplayer", players: 2 } });
+    // the external launcher (roblox-assistant) starts the test with those args
+    setTimeout(() => void h!.studio.spawnSession(s.sessionId, 2), 50);
+    const run = textOf(await c.callTool({ name: "run_test", arguments: { name: "two" } }));
+    expect(run).toMatch(/PASSED/);
+    expect(h!.studio.launches).toEqual([]);
+    const again = JSON.parse(textOf(await c.callTool({ name: "start_session", arguments: { players: 2, attach: true } })));
+    expect(again).toMatchObject({ sessionId: s.sessionId, reused: true });
+  });
+
+  it("start_session attach rejects Run mode", async () => {
+    const c = await connect();
+    const r = await c.callTool({ name: "start_session", arguments: { players: 0, attach: true } });
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toMatch(/BAD_PARAMS/);
   });
 });

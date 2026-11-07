@@ -216,8 +216,9 @@ Tools: `stagehand_status`, `list_actions`, `inspect(path | tag | class, depth)` 
 remotes, teams, tools, GUI paths), `validate_test(spec | name)`, `run_steps(steps, session?)` (ad hoc,
 unsaved), `run_test(name, wait=true, timeout)`, `run_suite(tag | names)`, `get_run(id)`, `tail_run(id,
 afterSeq)`, `cancel_run(id)`, `list_tests`, `get_test`, `save_test(name, spec)`, `delete_test`,
-`start_session(mode, players)`, `stop_session`, `eval_lua(code, on, as)` (guarded; off unless
-`--allow-eval`).
+`start_session(mode, players, attach?)`, `stop_session`. With `attach`, an external launcher
+(roblox-assistant `studio_play_debug`) starts the test with the returned `testArgs`; one-off Luau goes to
+roblox-assistant too.
 Resources: `stagehand://catalog`, `stagehand://tests/{name}`, `stagehand://runs/latest`.
 Prompt: `write_playtest` (template that instructs an agent to `inspect`, draft YAML, `validate_test`,
 `run_steps`, then `save_test`).
@@ -318,8 +319,7 @@ dock UI (tests, run button, live log, last result), docs, CI, release workflow p
   grouped by `{mode, players}` so a suite launches each topology at most once.
 - **Plugin `require` of game modules gets separate state** → documented; `game.*` hooks are the supported
   path to live state.
-- **Security of `lua`/`eval_lua`** → localhost-only broker, eval disabled by default, code steps marked in
-  reports.
+- **Security of `lua`** → localhost-only broker, code steps marked in reports.
 
 ## References
 

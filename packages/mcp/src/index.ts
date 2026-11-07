@@ -12,7 +12,6 @@ const HELP = `stagehand-mcp [options]
   --root <dir>          project dir (tests in <root>/playtests, runs in <root>/.stagehand/runs; default cwd)
   --port <n>            start of the broker port range (default $STAGEHAND_PORT or ${DEFAULT_PORT}); the first free of n..n+${PORT_RANGE - 1} is used
   --place <id|name>     Studio to drive when several are open: placeId or a substring of the place name (default $STAGEHAND_PLACE)
-  --allow-eval          enable the eval_lua tool
   --idle-timeout <dur>  end idle Studio sessions after this long (default 120s; 0 = never)
   --broker-only         run only the HTTP broker (no MCP stdio), for debugging
   -h, --help
@@ -28,7 +27,7 @@ async function main(): Promise<void> {
       root: { type: "string" },
       port: { type: "string" },
       place: { type: "string" },
-      "allow-eval": { type: "boolean", default: false },
+      "allow-eval": { type: "boolean", default: false }, // removed with eval_lua; accepted and ignored so old configs still start
       "idle-timeout": { type: "string" },
       "broker-only": { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
@@ -45,7 +44,6 @@ async function main(): Promise<void> {
     root: values.root ?? process.cwd(),
     port,
     place: values.place ?? process.env.STAGEHAND_PLACE,
-    allowEval: values["allow-eval"],
     sessions: values["idle-timeout"] !== undefined ? { idleTimeoutMs: parseDuration(numOrDur(values["idle-timeout"])) } : undefined,
   });
   await daemon.start().catch((e) => {

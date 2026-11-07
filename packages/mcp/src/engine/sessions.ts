@@ -284,6 +284,63 @@ export class SessionManager {
     return this.launch(cfg, o);
   }
 
+  /**
+   * Attach mode: register a session that something else (roblox-assistant `studio_play_debug start`) will
+   * launch, and return the `testArgs` it must pass. No `launch_session` is sent. The record stays in
+   * "launching" until its nodes attach; `ensure` then waits for it like for a launch of its own.
+   * An existing session with the same config is returned as is (`reused`); a different one is ended first.
+   */
+  async expect(cfg: NormalizedSession): Promise<{
+    sessionId: string;
+    mode: string;
+    players: number;
+    reused: boolean;
+    state: SessionState;
+    testArgs: { stagehand: { sessionId: string; port: number; mode: string; players: number } };
+  }> {
+    if (cfg.mode === "edit" || cfg.mode === "run")
+      throw new StagehandError("BAD_PARAMS", "attach mode supports play and multiplayer; Run mode needs the plugin's own launcher (omit attach)");
+    this.clearIdle();
+    const edit = this.registry.findEdit();
+    if (!edit)
+      throw new StagehandError("SESSION_ERROR", "no Studio edit node attached: open the place in Roblox Studio with the Stagehand plugin enabled");
+    const mode = cfg.mode;
+    const view = (s: SessionRecord, reused: boolean) => ({
+      sessionId: s.sessionId,
+      mode: s.mode,
+      players: s.players,
+      reused,
+      state: s.state,
+      testArgs: { stagehand: { sessionId: s.sessionId, port: this.opts.port, mode: s.mode, players: s.players } },
+    });
+    let s = this.session;
+    if (s && s.state !== "ended") {
+      const same = s.mode === mode && s.players === cfg.players;
+      if (same && (s.state === "launching" || (s.state === "ready" && this.isLive(s)))) {
+        if (s.state === "ready") this.scheduleIdle();
+        return view(s, true);
+      }
+      await this.end("replaced by an attached session");
+    }
+    const sessionId = `s_${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+    s = {
+      sessionId,
+      mode,
+      players: cfg.players,
+      state: "launching",
+      placeId: edit.placeId,
+      createdAt: Date.now(),
+      readyAt: null,
+      sessionPlayers: [],
+      setupDone: new Set(),
+      adopted: false,
+      endReason: null,
+    };
+    this.session = s;
+    this.log(`expecting externally launched ${mode} session ${sessionId} with ${cfg.players} player(s)`);
+    return view(s, false);
+  }
+
   private async launch(cfg: NormalizedSession, o: EnsureOptions): Promise<SessionHandle> {
     const mode = cfg.mode as Exclude<SessionMode, "edit">;
     const edit = this.registry.findEdit();

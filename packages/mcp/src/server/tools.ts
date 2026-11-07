@@ -143,7 +143,6 @@ export function registerTools(server: McpServer, d: Daemon): void {
       return json({
         broker: { port: d.broker.port, listening: !d.brokerError, error: d.brokerError },
         root: d.root,
-        allowEval: d.allowEval,
         place: d.place,
         studios: d.registry.edits().map((e) => ({ nodeId: e.nodeId, placeId: e.placeId, placeName: e.placeName, selected: e.selected })),
         nodes: d.broker.health().nodes,
@@ -585,11 +584,12 @@ export function registerTools(server: McpServer, d: Daemon): void {
     {
       title: "Start a Studio test session",
       description:
-        "Start (or reuse) a Studio test session so later runs and inspect calls are fast: players 0 = Run mode, 1 = Play, 2-8 = multiplayer (Studio simulated players). Waits until the server and all clients are attached and characters are loaded (or 2.5s after the players joined when no character spawns, for games that spawn characters from a menu; use wait: character.loaded in tests then). Fails if Studio has not started the test within 30s or it is not ready within 60s (1.5x for multiplayer).",
+        "Start (or reuse) a Studio test session so later runs and inspect calls are fast: players 0 = Run mode, 1 = Play, 2-8 = multiplayer (Studio simulated players). Waits until the server and all clients are attached and characters are loaded (or 2.5s after the players joined when no character spawns, for games that spawn characters from a menu; use wait: character.loaded in tests then). Fails if Studio has not started the test within 30s or it is not ready within 60s (1.5x for multiplayer). With attach: true Stagehand does not launch Studio. It returns `testArgs` at once; start the test yourself with roblox-assistant `studio_play_debug` (action start, the same mode and players, and these testArgs), then call run_test / run_suite, which wait for the nodes to attach. Attach mode supports play and multiplayer.",
       inputSchema: {
         mode: z.enum(["run", "play", "multiplayer"]).optional(),
         players: z.number().int().min(0).max(8).optional(),
         reset: z.enum(["respawn", "hook", "none"]).optional().describe("Reset applied if an existing session is reused (default none)"),
+        attach: z.boolean().optional().describe("Do not launch: register the session and return testArgs for an external launcher (roblox-assistant studio_play_debug)"),
       },
     },
     async (a, extraRaw) => {
@@ -597,6 +597,14 @@ export function registerTools(server: McpServer, d: Daemon): void {
       const errors: never[] = [];
       const cfg = normalizeSession({ mode: a.mode, players: a.players, reuse: true, reset: a.reset ?? "none" }, errors as never);
       if (errors.length) return fail(new StagehandError("BAD_PARAMS", JSON.stringify(errors)));
+      if (a.attach) {
+        try {
+          const r = await d.runs.exclusive(() => d.sessions.expect(cfg));
+          return json(r);
+        } catch (e) {
+          return fail(e, nodeHint(d));
+        }
+      }
       const sink = new ProgressSink(server, extra);
       try {
         const h = await d.runs.exclusive(() =>
@@ -633,35 +641,6 @@ export function registerTools(server: McpServer, d: Daemon): void {
     },
   );
 
-  server.registerTool(
-    "eval_lua",
-    {
-      title: "Evaluate Luau in Studio",
-      description:
-        "Run arbitrary Luau on a node and return its value and captured logs. `actor`, `player`, `character` and `vars` are in scope. Disabled unless the daemon was started with --allow-eval (returns EVAL_DISABLED). Defaults to the session's server, else the edit DataModel. For one-off debugging outside a Stagehand session, prefer a Studio MCP (roblox-assistant, Roblox Studio MCP).",
-      inputSchema: {
-        code: z.string().describe('Luau chunk, e.g. "return #game.Players:GetPlayers()"'),
-        on: z.enum(["edit", "server", "client"]).optional(),
-        as: z.string().optional().describe("Actor p1..p8 (client to run on, or the player bound on the server)"),
-        vars: z.record(z.string(), z.unknown()).optional(),
-      },
-      annotations: { destructiveHint: true },
-    },
-    async (a) => {
-      if (!d.allowEval) return fail(new StagehandError("EVAL_DISABLED", "eval_lua is disabled; restart stagehand-mcp with --allow-eval"));
-      try {
-        const node = pickNode(d, a.on, a.as);
-        const idx = a.as ? actorIndex(a.as) : null;
-        const env: Record<string, unknown> = {};
-        if (idx) env.actor = { name: a.as, playerIndex: idx };
-        if (a.vars) env.vars = a.vars;
-        const r = await d.registry.send(node.nodeId, "eval", { code: a.code, env }, { timeoutMs: 30_000 });
-        return json({ node: { nodeId: node.nodeId, role: node.role }, ...(r as object) });
-      } catch (e) {
-        return fail(e, nodeHint(d));
-      }
-    },
-  );
 }
 
 function actorIndex(as: string): number {

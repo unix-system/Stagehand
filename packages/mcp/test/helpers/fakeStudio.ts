@@ -134,7 +134,8 @@ export class FakeStudio {
     return node;
   }
 
-  private async spawnSession(sessionId: string, players: number): Promise<void> {
+  /** Start the session's nodes. Public so tests can simulate an external launcher (studio_play_debug testArgs). */
+  async spawnSession(sessionId: string, players: number): Promise<void> {
     const server = this.makeNode("server", sessionId, 0);
     await server.attach();
     server.start();

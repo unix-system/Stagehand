@@ -46,7 +46,6 @@ or commit a project-scoped `.mcp.json`:
 }
 ```
 
-To enable `eval_lua`, add `"--allow-eval"` to `args`.
 Stagehand stores tests in `playtests/` and reports in `.stagehand/runs/`, relative to the project root.
 Set the root with `--root`. The default is the daemon's working directory.
 
@@ -55,7 +54,6 @@ Set the root with `--root`. The default is the daemon's working directory.
 | `--root <dir>` | project dir (tests in `<root>/playtests`, runs in `<root>/.stagehand/runs`; default cwd) |
 | `--port <n>` | start of the broker port range (default `$STAGEHAND_PORT` or 45491); the first free port in `n`..`n+9` is used |
 | `--place <id\|name>` | Studio instance to use when multiple instances are open: a placeId or a case-insensitive substring of the place name (default `$STAGEHAND_PLACE`, else the most recently attached Studio) |
-| `--allow-eval` | enable the `eval_lua` tool |
 | `--idle-timeout <dur>` | end idle Studio sessions after this long (default 120s; 0 = never) |
 | `--broker-only` | run only the HTTP broker (no MCP stdio), for debugging |
 
@@ -110,7 +108,6 @@ The `?` symbol identifies an optional argument. Durations accept strings such as
 | [`delete_test`](#delete_test) | Delete a saved test. Keep its previous reports. |
 | [`start_session`](#start_session) | Start or reuse a Studio session with the selected mode and player count. |
 | [`stop_session`](#stop_session) | Stop a Studio test session and wait for confirmation. |
-| [`eval_lua`](#eval_lua) | Run Luau on a node and return its value and logs. |
 
 ### `stagehand_status`
 
@@ -312,6 +309,7 @@ The launch must start in 30 seconds or less. The session must become available i
 | `mode`? | `run` \| `play` \| `multiplayer` |  |
 | `players`? | integer |  |
 | `reset`? | `respawn` \| `hook` \| `none` | Reset applied if an existing session is reused (default none) |
+| `attach`? | boolean | Do not launch. Register the session and return `testArgs` for an external launcher such as roblox-assistant (see [Use with roblox-assistant](#use-with-roblox-assistant)). Play and multiplayer only |
 
 ### `stop_session`
 
@@ -328,19 +326,23 @@ Use the controlling daemon or Studio to stop a test that belongs to a different 
 |---|---|---|
 | `force`? | boolean | Stop the active Studio test, including a test started manually or by a different daemon |
 
-### `eval_lua`
+## Use with roblox-assistant
 
-This tool runs Luau on a node and returns its value and logs.
-The code can access `actor`, `player`, `character`, and `vars`.
-Start the daemon with `--allow-eval` to enable this tool. Otherwise, it returns `EVAL_DISABLED`.
-The default context is the session server, or the edit DataModel when no session exists.
-For debugging outside a Stagehand session, use a Studio MCP tool.
+Stagehand does not run one-off Luau. For debugging outside a Stagehand session, use the roblox-assistant MCP:
+`rml_execute_luau` (edit DataModel), `studio_play_debug` with `eval_server` or `eval_client` (running test),
+`rml_inspect_instances`, `studio_output_log`, and `studio_window_capture`.
+The `lua` step in a playtest still runs Luau inside a test.
 
-| Arg | Type | Notes |
-|---|---|---|
-| `code` | string | Luau chunk, e.g. "return #game.Players:GetPlayers()" |
-| `on`? | `edit` \| `server` \| `client` |  |
-| `as`? | string | Actor p1..p8 (client to run on, or the player bound on the server) |
+To let roblox-assistant start the playtest instead of the plugin:
+
+1. Start the log tap: `studio_output_log` with `action: "start"`. It writes `.stagehand/logs/latest.log`.
+2. Call `start_session` with `attach: true` and the mode and player count. Stagehand sends no launch command.
+   It returns `testArgs`.
+3. Call `studio_play_debug` with `action: "start"`, the same `mode` and `players`, and those `testArgs`.
+4. Call `run_test`, `run_suite` or `run_steps`. They wait for the server and clients to attach.
+5. `stop_session` ends the test through `EndTest`.
+
+Attach mode supports Play and multiplayer. Run mode needs the plugin launcher, so omit `attach` for it.
 | `vars`? | object |  |
 
 ## Resources
