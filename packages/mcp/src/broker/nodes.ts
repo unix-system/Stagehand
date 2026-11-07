@@ -50,10 +50,24 @@ interface Waiter {
   timer: NodeJS.Timeout;
 }
 
+/** Accepted terminal result kept briefly so a retry after a lost acknowledgement is idempotent. */
+interface Receipt {
+  fingerprint: string;
+  expiresAt: number;
+}
+
+const RECEIPT_LIMIT = 256;
+const RECEIPT_TTL_MS = 30_000;
+
+function fingerprintResult(req: ResultRequest): string {
+  return JSON.stringify([req.ok, req.result ?? null, req.error ?? null]);
+}
+
 interface NodeRecord {
   info: NodeInfo;
   queue: PendingCommand[];
   inflight: Map<string, PendingCommand>;
+  receipts: Map<string, Receipt>;
   waiter: Waiter | null;
   lastSeq: number;
 }
@@ -84,6 +98,8 @@ export interface RegistryOptions {
   pollTimeoutMs?: number;
   expiryMs?: number;
   eventFlushMs?: number;
+  /** How long an accepted result stays acknowledgeable for identical retries (ms). */
+  receiptTtlMs?: number;
   /** How often expiry is checked (ms). */
   sweepMs?: number;
 }
@@ -95,6 +111,7 @@ export class NodeRegistry {
   readonly pollTimeoutMs: number;
   readonly expiryMs: number;
   readonly eventFlushMs: number;
+  readonly receiptTtlMs: number;
   private readonly nodes = new Map<string, NodeRecord>();
   private readonly listeners = new Set<(e: RegistryEvent) => void>();
   private readonly sessionPlayers = new Map<string, SessionPlayer[]>();
@@ -105,6 +122,7 @@ export class NodeRegistry {
   private preferredPlace: string | null = null;
 
   constructor(opts: RegistryOptions = {}) {
+    this.receiptTtlMs = opts.receiptTtlMs ?? RECEIPT_TTL_MS;
     this.pollTimeoutMs = opts.pollTimeoutMs ?? POLL_TIMEOUT_MS;
     this.expiryMs = opts.expiryMs ?? NODE_EXPIRY_MS;
     this.eventFlushMs = opts.eventFlushMs ?? EVENT_FLUSH_MS;
@@ -275,7 +293,7 @@ export class NodeRegistry {
       lastSeen: now,
       catalogHash: null,
     };
-    this.nodes.set(nodeId, { info, queue: [], inflight: new Map(), waiter: null, lastSeq: 0 });
+    this.nodes.set(nodeId, { info, queue: [], inflight: new Map(), receipts: new Map(), waiter: null, lastSeq: 0 });
     this.emit({ kind: "attached", node: { ...info }, replaced });
     return {
       nodeId,
@@ -322,6 +340,16 @@ export class NodeRegistry {
       if (r.waiter) continue; // currently long-polling = alive
       if (now - r.info.lastSeen > this.expiryMs) this.detach(r.info.nodeId, "expired (no poll)");
     }
+  }
+
+  private findReceipt(r: NodeRecord, commandId: string): Receipt | null {
+    const receipt = r.receipts.get(commandId);
+    if (!receipt) return null;
+    if (receipt.expiresAt < Date.now()) {
+      r.receipts.delete(commandId);
+      return null;
+    }
+    return receipt;
   }
 
   private touch(nodeId: string): NodeRecord {
@@ -453,8 +481,22 @@ export class NodeRegistry {
   result(req: ResultRequest): void {
     const r = this.touch(req.node);
     const p = r.inflight.get(req.commandId);
-    if (!p) throw new StagehandError("BAD_REQUEST", `unknown commandId ${req.commandId}`, { httpStatus: 404 });
+    if (!p) {
+      // A retry of a result whose acknowledgement was lost: same contents succeed, different contents conflict.
+      const receipt = this.findReceipt(r, req.commandId);
+      if (receipt) {
+        if (receipt.fingerprint === fingerprintResult(req)) return;
+        throw new StagehandError(
+          "BAD_REQUEST",
+          `commandId ${req.commandId} already has a different committed result`,
+          { httpStatus: 409 },
+        );
+      }
+      throw new StagehandError("BAD_REQUEST", `unknown commandId ${req.commandId}`, { httpStatus: 404 });
+    }
     r.inflight.delete(req.commandId);
+    r.receipts.set(req.commandId, { fingerprint: fingerprintResult(req), expiresAt: Date.now() + this.receiptTtlMs });
+    while (r.receipts.size > RECEIPT_LIMIT) r.receipts.delete(r.receipts.keys().next().value as string);
     p.cleanup();
     if (req.ok) p.resolve(req.result ?? null);
     else

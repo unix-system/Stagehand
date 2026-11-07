@@ -32,6 +32,7 @@ Node.EDIT_ACTIVE_WINDOW = 30 -- seconds after a command/result during which edit
 Node.EDIT_IDLE_POLL_INTERVAL = 2 -- edit nodes: short-poll delay once idle for EDIT_ACTIVE_WINDOW
 Node.REATTACH_AFTER = 30 -- seconds of continuous poll failures before re-attaching under a new node id
 Node.MAX_QUEUE = 5000
+Node.SEEN_LIMIT = 512 -- command ids remembered to drop redelivered commands
 Node.SESSION_QUIET = 1.5 -- seconds without PlayerAdded before session.ready when the count is unknown
 -- Seconds to wait for every player's character once the players are in. Games with a menu flow keep
 -- players characterless until they pick a team, so after this session.ready goes out anyway with
@@ -81,6 +82,8 @@ function Node.new(opts: { [string]: any })
 		sessionPlayers = nil,
 		running = false,
 		busy = {},
+		_seen = {},
+		_seenOrder = {},
 		statusChanged = Signal.new(),
 		eventEmitted = Signal.new(),
 		_flushNow = Signal.new(),
@@ -253,6 +256,9 @@ function Node:_attachLoop(): boolean
 		end
 		if ok then
 			self._lastActivity = Env.clock()
+			-- command ids are per daemon process and restart after a daemon restart
+			self._seen = {}
+			self._seenOrder = {}
 			-- seq restarts at 1 per attach; unsent events are renumbered after node.ready
 			local pending = self.queue
 			self.seq = 0
@@ -314,9 +320,7 @@ function Node:_pollLoop(gen: number)
 		if status == 200 and type(data) == "table" and type(data.command) == "table" then
 			failures = 0
 			firstFailure = nil
-			self._lastActivity = Env.clock()
-			self._lastCommand = self._lastActivity
-			self:_dispatch(data.command)
+			self:receive(data.command)
 		elseif status == 204 or status == 200 then
 			failures = 0
 			firstFailure = nil
@@ -420,6 +424,10 @@ function Node:_postResult(commandId: string, ok: boolean, payload: any)
 		attempt += 1
 		local status, _, err = self.transport:request("POST", "/result", body)
 		if status == 200 or status == 404 then
+			return
+		elseif status == 409 then
+			-- the daemon already committed a different result for this command and keeps the first
+			Env.warn("[Stagehand] result for " .. tostring(commandId) .. " conflicts with the committed one; dropped")
 			return
 		elseif status == 410 then
 			self:_reattach("result: unknown node")
@@ -732,6 +740,25 @@ Node.handlers = handlers
 
 -- Not serialized per type (docs/protocol.md): parallel branches on this node run concurrently.
 local IMMEDIATE = { run_segment = true, cancel = true, ping = true }
+
+--- Transport-neutral entry point: every adapter (HTTP poll today, a push adapter later) hands each received
+--- command here. A command id seen before is dropped, so a redelivery never runs a handler twice.
+function Node:receive(command: any)
+	local id = command.id
+	if id ~= nil then
+		if self._seen[id] then
+			return
+		end
+		self._seen[id] = true
+		table.insert(self._seenOrder, id)
+		if #self._seenOrder > Node.SEEN_LIMIT then
+			self._seen[table.remove(self._seenOrder, 1)] = nil
+		end
+	end
+	self._lastActivity = Env.clock()
+	self._lastCommand = self._lastActivity
+	self:_dispatch(command)
+end
 
 function Node:_dispatch(command: any)
 	local task = Env.task()

@@ -125,6 +125,47 @@ describe("Node", function()
 		eq(#tr.events[1].catalogHash, 40)
 	end)
 
+	it("receive drops a redelivered command id so its handler runs once", function()
+		Setup.world()
+		local tr = fakeTransport()
+		local node = Node.new({ role = "edit", transport = tr, version = "0.1.0" })
+		node.nodeId = "n_1"
+		local runs = 0
+		local original = Node.handlers.ping
+		Node.handlers.ping = function()
+			runs += 1
+			return { pong = true }
+		end
+		node:receive({ id = "c_1", type = "ping", params = {} })
+		node:receive({ id = "c_1", type = "ping", params = {} })
+		waitFor(function()
+			return #tr.results >= 1
+		end, 1)
+		task.wait(0.1)
+		Node.handlers.ping = original
+		eq(runs, 1)
+		eq(#tr.results, 1)
+	end)
+
+	it("does not retry a result the daemon rejects as conflicting", function()
+		Setup.world()
+		local tr = fakeTransport()
+		local posts = 0
+		local base = tr.request
+		function tr:request(method, path, body)
+			if path == "/result" then
+				posts += 1
+				return 409, { error = { code = "BAD_REQUEST", message = "conflict" } }
+			end
+			return base(self, method, path, body)
+		end
+		local node = Node.new({ role = "edit", transport = tr, version = "0.1.0" })
+		node.nodeId = "n_1"
+		node:receive({ id = "c_1", type = "ping", params = {} })
+		task.wait(0.3)
+		eq(posts, 1)
+	end)
+
 	it("launch_session passes the node's own daemon port and transport to the launcher", function()
 		Setup.world()
 		local tr = fakeTransport()

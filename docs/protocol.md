@@ -20,7 +20,7 @@ Nodes attach to the broker, request commands, send results, and report events.
 |---|---|---|---|
 | `POST /v1/attach` | node → broker | `200` attach response | `400` |
 | `GET /v1/poll?node=<nodeId>[&wait=<ms>]` | node → broker | `200 {command}` or `204` after 25 s (or `wait` ms) | `410` unknown node → re-attach |
-| `POST /v1/result` | node → broker | `200 {ok:true}` | `404 BAD_REQUEST` unknown commandId (late result after a daemon timeout/cancel; the node ignores it), `410` |
+| `POST /v1/result` | node → broker | `200 {ok:true}` | `200` also for an identical retry of an accepted result (receipt kept 30 s, 256 per node); `404 BAD_REQUEST` unknown or expired commandId (late result after a daemon timeout/cancel; the node ignores it); `409 BAD_REQUEST` same commandId with different contents (first result is kept); `410` |
 | `POST /v1/events` | node → broker | `200 {ack:<lastSeq>}` | `410` |
 | `GET /v1/health` | anyone | `200` health | — |
 

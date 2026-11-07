@@ -118,6 +118,23 @@ describe("broker over HTTP", () => {
     await expect(sendP).resolves.toEqual({ pong: true, t: 1 });
   });
 
+  it("acknowledges an identical result retry and rejects a conflicting one", async () => {
+    const n = node({ role: "edit" });
+    await n.attach();
+    const pollP = n.poll();
+    const sendP = registry.send(n.nodeId, "ping", {}, { timeoutMs: 1000 });
+    const r = await pollP;
+    expect((await n.result(r.command.id, true, { pong: true })).status).toBe(200);
+    await expect(sendP).resolves.toEqual({ pong: true });
+    const retry = await n.result(r.command.id, true, { pong: true });
+    expect(retry.status).toBe(200);
+    expect(retry.body).toEqual({ ok: true });
+    const conflict = await n.result(r.command.id, true, { pong: false });
+    expect(conflict.status).toBe(409);
+    // the first committed outcome is unchanged
+    expect((await n.result(r.command.id, true, { pong: true })).status).toBe(200);
+  });
+
   it("queues commands sent before the poll arrives", async () => {
     const n = node({ role: "edit" });
     await n.attach();
