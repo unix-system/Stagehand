@@ -10,6 +10,8 @@ const MAX_BODY = 8 * 1024 * 1024;
 export interface HealthExtras {
   sessions: unknown[];
   activeRun: unknown;
+  /** Native route id of this daemon; lets the plugin skip an HTTP port whose daemon it already reaches natively. */
+  route?: string | null;
 }
 
 export interface BrokerServerOptions {
@@ -88,6 +90,7 @@ export class BrokerServer {
       ok: true,
       version: BROKER_VERSION,
       port: this.port,
+      route: extras.route ?? null,
       uptimeMs: now - this.startedAt,
       nodes: this.registry.list().map((n) => ({
         nodeId: n.nodeId,

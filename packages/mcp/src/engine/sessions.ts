@@ -53,6 +53,8 @@ export interface SessionManagerOptions {
   port: number;
   /** Native route id of this daemon (null when only the HTTP broker is used). Travels in the test args. */
   route?: string | null;
+  /** True while a native link to a Studio exists; without one the test args omit the route so peers use HTTP. */
+  routeLinked?: () => boolean;
   /** Native transport: tell the Edit plugins a session is expected (attach mode). */
   announce?: (sessionId: string, mode: string, players: number) => void;
   /** How long an accepted launch may take to become ready (default 60000; multiplayer gets 1.5x). */
@@ -330,7 +332,7 @@ export class SessionManager {
         stagehand: {
           sessionId: s.sessionId,
           port: this.opts.port,
-          ...(this.opts.route ? { route: this.opts.route } : {}),
+          ...(this.opts.route && (this.opts.routeLinked?.() ?? true) ? { route: this.opts.route } : {}),
           mode: s.mode,
           players: s.players,
         },

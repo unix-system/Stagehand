@@ -109,7 +109,7 @@ local function main()
 				warn("[Stagehand] native transport only, and the Edit DataModel is unreachable: " .. tostring(why))
 				return
 			else
-				print("[Stagehand] native route unavailable (" .. tostring(why) .. "); using HTTP")
+				warn("[Stagehand] native route unavailable (" .. tostring(why) .. "); using HTTP with a request budget")
 			end
 		elseif mode == "native" then
 			warn("[Stagehand] native transport only, but this test was not launched over a native route")
@@ -120,13 +120,16 @@ local function main()
 				.. (if transport then `native route {route}` else `daemon port {port}`)
 				.. ")"
 		)
+		-- A server peer always offers the HTTP relay, even when it itself is native: a client that could not reach
+		-- the Edit hub falls back to it instead of finding no relay at all.
+		if role == "server" and Config.USE_REMOTE_RELAY then
+			Remote.serve(Http.new(port))
+		end
 		if not transport then
 			local http = Http.new(port)
 			transport = http
 			if role == "client" and Config.USE_REMOTE_RELAY then
 				transport = Remote.client()
-			elseif role == "server" and Config.USE_REMOTE_RELAY then
-				Remote.serve(http)
 			end
 		end
 		local node = Node.new({
@@ -218,27 +221,45 @@ local function main()
 			end
 		end
 
-		local function startHttp()
+		-- `hybrid`: the native hub is active too. Daemons it already reaches over the channel are skipped (their
+		-- /health carries the native route), so a Windows daemon is one node; daemons the channel cannot reach
+		-- (a WSL daemon, or a second daemon whose pipe was refused) still attach over HTTP.
+		local function startHttp(hybrid: boolean?)
 			-- One scanner probes the ports that have no attached node, one cheap request at a time. Per-port
 			-- nodes only start attaching once their port answers, so a range with no daemons costs a single
 			-- request stream instead of PORT_RANGE retry loops competing with the real attach for HttpService.
-			local transports, alive = {}, {}
+			local transports, alive, firstSeen = {}, {}, {}
 			for i = 0, Config.PORT_RANGE - 1 do
 				transports[i] = Http.new(basePort + i)
 				alive[i] = false
 			end
+			local httpNodes = {}
 			task.spawn(function()
 				while true do
 					for i = 0, Config.PORT_RANGE - 1 do
-						local node = nodes[i + 1]
+						local node = httpNodes[i]
 						if node and node.state ~= "attached" and not alive[i] then
-							local status = transports[i]:request("GET", "/health")
+							local status, data = transports[i]:request("GET", "/health")
 							if status == 200 then
-								alive[i] = true
+								local route = if type(data) == "table" then data.route else nil
+								if not hybrid or type(route) ~= "string" then
+									alive[i] = true
+								elseif hub and hub:hasRoute(route) then
+									firstSeen[i] = nil
+								else
+									-- Its native link may still be coming up: give it a few seconds before using HTTP.
+									firstSeen[i] = firstSeen[i] or os.clock()
+									if os.clock() - firstSeen[i] >= 5 then
+										alive[i] = true
+									end
+								end
+							else
+								firstSeen[i] = nil
 							end
 						end
 					end
-					task.wait(2)
+					-- HttpService allows ~500 requests/min per DataModel; a hybrid scan runs forever, so keep it slow.
+					task.wait(if hybrid then 10 else 2)
 				end
 			end)
 			for i = 0, Config.PORT_RANGE - 1 do
@@ -258,9 +279,15 @@ local function main()
 					ui = ui,
 				})
 				node:start()
+				httpNodes[i] = node
 				table.insert(nodes, node)
+				if hybrid and dock then
+					dock:addNode(node)
+				end
 			end
-			startDock(Config.PORT_RANGE)
+			if not hybrid then
+				startDock(Config.PORT_RANGE)
+			end
 		end
 
 		local function startNative(): boolean
@@ -342,6 +369,10 @@ local function main()
 
 		task.spawn(function()
 			if mode ~= "http" and startNative() then
+				if mode == "auto" then
+					-- Daemons the channel cannot reach (WSL, a refused second pipe) are still found over HTTP.
+					startHttp(true)
+				end
 				return
 			end
 			if mode == "native" then

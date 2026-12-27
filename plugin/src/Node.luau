@@ -17,6 +17,7 @@ local Inspect = require(script.Parent.Inspect)
 local Serialize = require(script.Parent.Serialize)
 local Signal = require(script.Parent.Signal)
 local Lua = require(script.Parent.Actions.Lua)
+local Http = require(script.Parent.Transport.Http)
 
 local Node = {}
 Node.__index = Node
@@ -27,7 +28,12 @@ Node.SHORT_POLL_INTERVAL = 0.1 -- session nodes: re-poll delay when nothing is q
 Node.ACTIVE_WINDOW = 3 -- seconds after a command/result during which session nodes poll at SHORT_POLL_INTERVAL
 Node.RELAY_SHORT_POLL_INTERVAL = 0.4 -- relayed (client) nodes share the server's HttpService budget
 Node.RESULT_RETRY_BUDGET = 10 -- seconds of retries for POST /result
+Node.RESULT_THROTTLED_BUDGET = 150 -- ... while the HttpService request budget is exhausted: wait for it, do not give up
 Node.IDLE_POLL_INTERVAL = 0.75 -- session nodes: re-poll delay once idle for ACTIVE_WINDOW
+Node.POLL_PER_PEER = 0.2 -- HTTP session nodes: poll interval = peers * this, so all of them share ~300 polls/min
+Node.POLL_MAX_INTERVAL = 0.9 -- ... but a command is never picked up later than this
+Node.HTTP_FLUSH_INTERVAL = 2 -- event batches over HTTP once the request window is filling
+Node.FLUSH_RELAX_USED = 150 -- requests in the window above which event flushes slow to HTTP_FLUSH_INTERVAL
 Node.EDIT_ACTIVE_WINDOW = 30 -- seconds after a command/result during which edit nodes long-poll
 Node.EDIT_IDLE_POLL_INTERVAL = 2 -- edit nodes: short-poll delay once idle for EDIT_ACTIVE_WINDOW
 Node.REATTACH_AFTER = 30 -- seconds of continuous poll failures before re-attaching under a new node id
@@ -141,6 +147,11 @@ end
 
 Node.MAX_BATCH_BYTES = 200 * 1024 -- native channel messages are capped at 1 MiB; batches stay far below
 
+--- Poll delay for a session node over HTTP when `players` clients (plus the server) share one request budget.
+function Node.sessionPollInterval(players: number): number
+	return math.min(Node.POLL_MAX_INTERVAL, math.max(Node.SHORT_POLL_INTERVAL, (players + 1) * Node.POLL_PER_PEER))
+end
+
 function Node:_flushOnce(): boolean
 	if #self.queue == 0 or not self.nodeId then
 		return true
@@ -160,7 +171,7 @@ function Node:_flushOnce(): boolean
 		batch = Json.array(table.move(batch, 1, count, 1, {}))
 	end
 	local last = batch[#batch].seq
-	local status, data = self.transport:request("POST", "/events", { node = self.nodeId, events = batch })
+	local status, data, err = self.transport:request("POST", "/events", { node = self.nodeId, events = batch })
 	if status == 200 then
 		local ack = (type(data) == "table" and tonumber(data.ack)) or last
 		local keep = {}
@@ -174,20 +185,29 @@ function Node:_flushOnce(): boolean
 	elseif status == 410 then
 		self:_reattach("events: unknown node")
 	end
+	self._flushThrottled = Http.isThrottled(err)
 	return false
 end
 
 function Node:_flushLoop(gen: number)
 	local task = Env.task()
 	while self.running and gen == self._generation do
+		local sending = #self.queue > 0 and self.nodeId ~= nil
 		local ok = self:_flushOnce()
-		if #self.queue == 0 then
-			Conditions.waitForWake({ self._flushNow }, Node.FLUSH_INTERVAL, nil)
-		elseif ok and self.transport.push then
+		if not ok then
+			-- a throttled HttpService budget is left to the results: events wait it out
+			task.wait(if self._flushThrottled then 2 else 0.5)
+		elseif sending and self.transport.push then
 			-- native: the next batch goes out as soon as this one committed
 			task.wait()
+		elseif sending then
+			-- HTTP: while the shared budget has room, flush quickly; once it fills, one request per interval
+			-- and the events accumulate into the next batch
+			task.wait(
+				if Http.windowUsed() > Node.FLUSH_RELAX_USED then Node.HTTP_FLUSH_INTERVAL else Node.FLUSH_INTERVAL
+			)
 		else
-			task.wait(if ok then Node.FLUSH_INTERVAL else 0.5)
+			Conditions.waitForWake({ self._flushNow }, Node.FLUSH_INTERVAL, nil)
 		end
 	end
 end
@@ -378,12 +398,13 @@ function Node:_pollLoop(gen: number)
 			elseif short then
 				-- Fast while commands are flowing, slow when idle: all session nodes share one game server's
 				-- HttpService budget (500 requests/min), and 10 polls/s per node blew through it mid-run.
-				local idle = Env.clock() - (self._lastActivity or 0) > Node.ACTIVE_WINDOW
-				local active = if self.transport.kind == "remote"
-					then Node.RELAY_SHORT_POLL_INTERVAL
-					else Node.SHORT_POLL_INTERVAL
-				task.wait(if idle then Node.IDLE_POLL_INTERVAL else active)
+				-- No fast/idle split: the interval is derived from the peer count (server + every client share
+				-- one HttpService budget), so the total stays near 300 polls/min and pickup is under 1 s.
+				task.wait(Node.sessionPollInterval(tonumber(self.expectedPlayers) or 3))
 			end
+		elseif status == 0 and Http.isThrottled(err) then
+			-- Our own request budget (or Roblox's) is exhausted: results get it first. Not an outage.
+			task.wait(1)
 		elseif status == 410 then
 			self:_reattach("poll: unknown node")
 		elseif status == 0 and self.onAttachFailed and string.find(tostring(err), "ConnectFail", 1, true) then
@@ -483,6 +504,7 @@ function Node:_postResult(commandId: string, ok: boolean, payload: any)
 			return
 		end
 		local elapsed = Env.clock() - started
+		local budget = if Http.isThrottled(err) then Node.RESULT_THROTTLED_BUDGET else Node.RESULT_RETRY_BUDGET
 		Env.warn(
 			string.format(
 				"[Stagehand] POST /result for %s failed (attempt %d, status %s, %.1fs): %s",
@@ -493,7 +515,7 @@ function Node:_postResult(commandId: string, ok: boolean, payload: any)
 				tostring(err)
 			)
 		)
-		if elapsed + delay > Node.RESULT_RETRY_BUDGET then
+		if elapsed + delay > budget then
 			Env.warn(
 				"[Stagehand] giving up on the result of "
 					.. tostring(commandId)
@@ -661,7 +683,7 @@ function handlers.ping(self, _params)
 		pong = true,
 		t = Env.clock() * 1000,
 		transport = self.transport.kind or "http",
-		httpRequests = require(script.Parent.Transport.Http).count,
+		httpRequests = Http.count,
 	}
 end
 

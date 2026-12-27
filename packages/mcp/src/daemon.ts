@@ -73,6 +73,7 @@ export class Daemon {
       ...opts.sessions,
       port,
       route: this.transport === "http" ? null : this.route,
+      routeLinked: () => this.transport === "native" || (this.native?.hasLink() ?? false),
       announce: (sessionId, mode, players) => this.native?.announce(sessionId, mode, players),
       log: this.log,
     });
@@ -93,7 +94,13 @@ export class Daemon {
       port,
       host: opts.host,
       log: (m) => this.log(m),
-      health: () => ({ sessions: this.sessions.list(), activeRun: this.runs.active()?.summary() ?? null }),
+      health: () => ({
+        sessions: this.sessions.list(),
+        activeRun: this.runs.active()?.summary() ?? null,
+        // Whenever the channel SDK loaded (a link may still be coming up; the plugin waits for it). Without
+        // the SDK (WSL) the daemon is reachable over HTTP alone.
+        route: this.transport !== "http" && this.nativeError === null ? this.route : null,
+      }),
     });
     this.registry.on((e) => {
       if (e.kind === "event" && e.event.type === "node.ready") this.fetchCatalog(e.node.nodeId, true);

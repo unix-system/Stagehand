@@ -445,8 +445,11 @@ daemon ⇄ authenticated pipe (one per daemon per Edit PID) ⇄ bridge channel s
 **Selection.** `--transport native|http|auto` on the daemon (default `auto`; `STAGEHAND_TRANSPORT`), and the
 plugin setting `Stagehand.Transport` / `Config.TRANSPORT`. `http` serves only the broker; `native` runs no
 broker at all and the plugin issues no HTTP request of any kind (no health scan, attach, poll, event flush or
-result POST); `auto` runs both, and the plugin picks one route for the whole load: native when the observer
-registers the endpoint within `Config.NATIVE_READY_WAIT` (6 s), else HTTP. A playtest DataModel follows the
+result POST); `auto` runs both: the plugin uses native when the observer registers the endpoint within
+`Config.NATIVE_READY_WAIT` (6 s), else HTTP only. With native active it still scans the HTTP port range, so a
+daemon the channel cannot reach (e.g. one in WSL, or a second daemon whose pipe was refused) attaches over HTTP;
+`GET /v1/health` carries the daemon's `route`, and a port whose route already has a native session is skipped
+(one node per daemon). A daemon only puts `route` in attach-mode test args while a native link exists. A playtest DataModel follows the
 route in its test args and, in `auto`, falls back to HTTP when the Edit DataModel has no native hub.
 
 **Ownership and routing.** Each daemon has a random `route` id (`r` + 10 hex). It opens the session

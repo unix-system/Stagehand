@@ -20,7 +20,8 @@ Peer.kind = "native"
 Peer.push = true
 Peer.REQUEST_TIMEOUT = { ["/attach"] = 40, ["/result"] = 70, ["/events"] = 70 }
 Peer.DEFAULT_TIMEOUT = 40
-Peer.PROBE_TIMEOUT = 3
+Peer.PROBE_TIMEOUT = 2 -- one probe attempt
+Peer.PROBE_WINDOW = 15 -- seconds of probing before the Edit DataModel is declared hub-less
 
 local function decode(text: any): any
 	local hs = Env.service("HttpService")
@@ -82,7 +83,14 @@ function Peer.connect(opts: { [string]: any }): (any, string?)
 		end
 	end)
 	-- Is a Stagehand hub on the other side? An Edit plugin on the HTTP transport never answers.
-	local status = self:_roundTrip({ t = "probe" }, opts.probeTimeout or Peer.PROBE_TIMEOUT)
+	-- A multiplayer launch keeps the Edit DataModel busy for seconds (it is starting every client), so a single
+	-- short probe used to time out and silently demote the peer to HTTP. Re-probe for the whole window.
+	local window = opts.probeTimeout or Peer.PROBE_WINDOW
+	local deadline = Env.clock() + window
+	local status = nil
+	repeat
+		status = self:_roundTrip({ t = "probe" }, math.min(window, Peer.PROBE_TIMEOUT))
+	until status ~= nil or Env.clock() >= deadline or self.closed
 	if status == nil then
 		self:destroy()
 		return nil, "the Edit DataModel has no native Stagehand hub"

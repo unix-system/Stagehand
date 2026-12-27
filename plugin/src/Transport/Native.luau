@@ -125,6 +125,11 @@ function Hub:_sync()
 	end
 end
 
+--- Does a live native session belong to the daemon with this route id?
+function Hub:hasRoute(route: any): boolean
+	return type(route) == "string" and self.byRoute[route] ~= nil
+end
+
 -- Sessions (one per daemon) -------------------------------------------------------------------
 
 function Hub:_openSession(handle: string)

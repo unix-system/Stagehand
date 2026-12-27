@@ -178,6 +178,12 @@ export class NativeBridge {
     };
   }
 
+  /** Is any Edit plugin linked over the channel right now? */
+  hasLink(): boolean {
+    for (const t of this.targets.values()) if (t.state === "linked" && t.link && !t.link.isClosed) return true;
+    return false;
+  }
+
   /** Tell every linked Edit plugin a session is expected (attach mode: something else launches the test). */
   announce(sessionId: string, mode: string, players: number): void {
     for (const t of this.targets.values()) {
