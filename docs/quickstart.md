@@ -41,7 +41,7 @@ On Windows, put quotation marks around paths that contain spaces. Node accepts f
 
 After registration, restart your agent's MCP session. Set `--root` to the `examples` directory for this procedure. Stagehand looks for `playtests/` in that directory.
 
-When Studio requests localhost access for the plugin, select **Allow**. The daemon uses the first available port in its configured range. The `stagehand_status` tool reports the selected port. If Stagehand does not connect, see [plugin setup](plugin.md).
+If Studio requests localhost access for the plugin, select **Allow**. Studio does not ask when the plugin uses the native channel of the roblox-assistant bridge. The `stagehand_status` tool connects to Studio and reports the transport. If Stagehand does not connect, see [plugin setup](plugin.md).
 
 ## 3. Examine the connection and run the test {#_3-check-the-connection-and-run-the-test}
 
@@ -54,7 +54,7 @@ Use the `stagehand_status`, `list_tests`, `validate_test`, and `run_test` MCP to
 The test assigns `p1` to the Blue team. A game hook creates the character. The test equips the Gun and does a check for the `Hostile` tag. If the test fails, read the cause and logs before you run it again.
 
 ::: tip Multiple open places
-Set `--place` to a place ID or part of a place name. Stagehand uses this value to select a Studio instance.
+Stagehand prefers the place that matches your project. To select a different one, tell your agent the name of the place, or set `--place`.
 :::
 
 ## 4. Configure Stagehand for your game {#_4-bring-stagehand-to-your-game}
@@ -69,7 +69,7 @@ Set `--root` to your game's project directory. Save tests in its `playtests/` fo
 
 | Symptom | Check |
 | --- | --- |
-| No Studio node appears | Make sure that the plugin is installed. Open the place. Give the plugin permission to connect to localhost. |
+| No Studio node appears | Make sure that the plugin is installed. Open the place. Give the plugin permission to connect to localhost. Then call `stagehand_status` again. |
 | No saved tests appear | Make sure that `--root` points to the directory containing `playtests/`. |
 | The sample cannot find a hook or tool | Open the built sample place, rather than an empty baseplate. |
 | Studio has an active test | Stop the current test or use the MCP `stop_session` tool before you start a new test. |

@@ -19,6 +19,7 @@ import {
   type DaemonNode,
   type NodeTarget,
   type ParallelNode,
+  type PauseNode,
   type Plan,
   type PlanNode,
   type PlanStep,
@@ -29,7 +30,7 @@ import {
 import { pushProgress } from "./progress.js";
 import { Reporter } from "./reporter.js";
 import type { SessionHandle, SessionManager } from "./sessions.js";
-import type { FailureInfo, LogRecord, PartialRunResult, RunEvent, RunResult, RunStatus, StepRecord } from "./types.js";
+import type { FailureInfo, LogRecord, PartialRunResult, PauseAction, PauseInfo, RunEvent, RunResult, RunStatus, StepRecord } from "./types.js";
 import { validateInput } from "./validate.js";
 
 type Outcome = "passed" | "failed" | "cancelled";
@@ -46,6 +47,22 @@ export interface RunRequest {
   expectName?: string;
   /** Shared fragments (playtests/_shared) for `use:` steps. */
   sharedFragments?: Record<string, Step[]>;
+  /** Skip `pause` steps instead of waiting for the person at Studio. */
+  skipPauses?: boolean;
+}
+
+interface PauseAnswer {
+  action: PauseAction | "timeout" | "aborted";
+  by: "user" | "agent" | "condition" | "timeout" | "run";
+  note?: string;
+}
+
+interface OpenPause {
+  info: Omit<PauseInfo, "elapsedMs">;
+  since: number;
+  /** Errors logged while waiting: the person is trying things out, so they do not fail the run. */
+  errors: number;
+  answer: (a: PauseAnswer) => void;
 }
 
 export interface RunManagerDeps {
@@ -75,7 +92,7 @@ export class RunManager {
   /** Validate and queue a run. Invalid specs produce a finished run with status "error". */
   start(req: RunRequest): Run {
     const live = this.deps.sessions.current();
-    const liveSession = live && live.state === "ready" ? { mode: live.mode, players: live.players } : null;
+    const liveSession = live && live.state !== "ending" && live.state !== "ended" ? { mode: live.mode, players: live.players } : null;
     const v = validateInput(req.input, this.deps.catalog, { extraVars: req.extraVars, expectName: req.expectName, liveSession, sharedFragments: req.sharedFragments });
     const name = v.spec?.name ?? req.fallbackName ?? "invalid";
     const { runId, dir } = this.deps.runs.allocate(name);
@@ -154,6 +171,9 @@ export class Run {
   private ignoreErrors: RegExp[] = [];
   private runTimer: NodeJS.Timeout | null = null;
   private runDeadline = 0;
+  /** Open pauses hold the run timer; this is what was left of the budget when the first one began. */
+  private heldMs: number | null = null;
+  private readonly pauses = new Map<string, OpenPause>();
   private readonly dispatchedAt = new Map<string, number>();
 
   private isCancelled(): boolean {
@@ -213,6 +233,25 @@ export class Run {
     return true;
   }
 
+  /** Cancelled, but its teardown may still be going. */
+  get cancelling(): boolean {
+    return this.isCancelled();
+  }
+
+  /** The pause the run is waiting in, if any (the oldest when parallel branches hold several). */
+  paused(): PauseInfo | null {
+    const p = this.pauses.values().next().value;
+    return p ? { ...p.info, elapsedMs: Date.now() - p.since } : null;
+  }
+
+  /** Answer a pause (default: the one `paused()` returns). False when it is not waiting. */
+  resume(action: PauseAction, note: string | undefined, by: "user" | "agent", stepId?: string): boolean {
+    const p = stepId === undefined ? this.pauses.values().next().value : this.pauses.get(stepId);
+    if (!p) return false;
+    p.answer({ action, by, note: note?.trim() || undefined });
+    return true;
+  }
+
   get totalSteps(): number {
     return this.records.size;
   }
@@ -235,6 +274,7 @@ export class Run {
       steps: { total: this.totalSteps, finished: this.finishedSteps },
       dir: this.dir,
       lastSeq: this.seq,
+      ...(this.pauses.size ? { paused: this.paused() } : {}),
     };
   }
 
@@ -281,6 +321,11 @@ export class Run {
       return;
     }
     if (ev.runId !== this.id) return;
+    if (ev.type === "pause.response") {
+      const action = ev.action === "problem" || ev.action === "stop" ? ev.action : "continue";
+      this.resume(action, typeof ev.note === "string" ? ev.note : undefined, "user", String(ev.stepId));
+      return;
+    }
     if (ev.type.startsWith("segment.")) {
       if (ev.type === "segment.started" && typeof ev.segmentId === "string") this.onSegmentStarted(node, ev.segmentId);
       this.emit(ev.type, { runId: this.id, segmentId: ev.segmentId, node: node.nodeId, status: ev.status });
@@ -366,10 +411,15 @@ export class Run {
   }
 
   private extendRunTimer(ms: number): void {
-    if (!this.runTimer || ms <= 0) return;
-    clearTimeout(this.runTimer);
-    this.runDeadline += ms;
-    this.runTimer = setTimeout(() => this.abortRun("timeout"), Math.max(0, this.runDeadline - Date.now()));
+    if (ms <= 0) return;
+    if (this.heldMs !== null) this.heldMs += ms;
+    else if (this.runTimer) this.startRunTimer(this.runDeadline + ms - Date.now());
+  }
+
+  private startRunTimer(ms: number): void {
+    if (this.runTimer) clearTimeout(this.runTimer);
+    this.runDeadline = Date.now() + ms;
+    this.runTimer = setTimeout(() => this.abortRun("timeout"), Math.max(0, ms));
   }
 
   private onLog(node: NodeInfo, ev: NodeEvent): void {
@@ -389,6 +439,11 @@ export class Run {
     if (level !== "error" || log.ignored || !this.plan?.failOnError || !this.phaseActive) return;
     const target = stepId ?? this.activeStepId();
     const rec = target ? this.records.get(target) : undefined;
+    const pause = rec && this.pauses.get(rec.id);
+    if (pause) {
+      pause.errors++;
+      return;
+    }
     if (!rec) {
       this.failed = true;
       this.infraError ??= new StagehandError("ACTION_ERROR", `error logged outside any step (failOnError): ${log.message}`);
@@ -521,9 +576,7 @@ export class Run {
       this.vars = { ...this.plan.vars };
       this.ignoreErrors = compileIgnore(this.plan.ignoreErrors);
 
-      const budget = this.timeoutOverrideMs ?? this.plan.timeoutMs;
-      this.runDeadline = Date.now() + budget;
-      this.runTimer = setTimeout(() => this.abortRun("timeout"), budget);
+      this.startRunTimer(this.timeoutOverrideMs ?? this.plan.timeoutMs);
       this.phaseActive = true;
 
       let ok = true;
@@ -614,6 +667,8 @@ export class Run {
         return this.runSegment(n, signal);
       case "daemon":
         return this.runDaemonStep(n, signal);
+      case "pause":
+        return this.runPause(n, signal);
       case "parallel":
         return this.runParallel(n, signal);
       case "group":
@@ -874,6 +929,127 @@ export class Run {
     return rec.soft ? "passed" : "failed";
   }
 
+  /** Why nobody can be asked, or null when a pause may wait. */
+  private noPauseReason(): string | null {
+    if (this.req.skipPauses) return "pauses are off for this run";
+    if (this.isCancelled()) return "run cancelled";
+    const h = this.handle;
+    const nodes = h?.sessionId ? this.deps.registry.sessionNodes(h.sessionId) : [this.deps.registry.findEdit(h?.placeId)];
+    return nodes.some((x) => x?.transport === "studiomcp") ? "nobody can answer in a headless Studio" : null;
+  }
+
+  /** Wait for the person at Studio (or the agent, or `until`). The run's own time budget stands still meanwhile. */
+  private async runPause(n: PauseNode, signal: AbortSignal): Promise<Outcome> {
+    const s = n.step;
+    const rec = this.records.get(s.id)!;
+    if (signal.aborted) {
+      this.skipStep(s.id, "aborted");
+      return "cancelled";
+    }
+    const skip = n.ifVar && !isTruthy(this.vars[n.ifVar]) ? "if" : this.noPauseReason();
+    if (skip) {
+      this.skipStep(s.id, skip);
+      return "passed";
+    }
+    rec.status = "running";
+    rec.startedAt = Date.now();
+    this.lastStarted = rec.id;
+
+    const done = new AbortController();
+    let answer!: (a: PauseAnswer) => void;
+    const answered = new Promise<PauseAnswer>((r) => (answer = r));
+    const pause: OpenPause = {
+      info: { stepId: s.id, message: String(s.params.message), actor: s.actor, until: n.until?.display ?? null, timeoutMs: s.timeoutMs },
+      since: rec.startedAt,
+      errors: 0,
+      answer,
+    };
+    if (this.runTimer && this.heldMs === null) {
+      clearTimeout(this.runTimer);
+      this.heldMs = Math.max(0, this.runDeadline - Date.now());
+    }
+    this.pauses.set(s.id, pause);
+    this.stepEvent(rec, "step.started", { origin: "daemon" });
+    this.emit("run.paused", { runId: this.id, ...this.paused() });
+    const timer = setTimeout(() => answer({ action: "timeout", by: "timeout" }), s.timeoutMs);
+    const onAbort = () => answer({ action: "aborted", by: "run" });
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (n.until) {
+      this.watchUntil(n.until, s, done.signal).then(
+        (ok) => ok && answer({ action: "continue", by: "condition" }),
+        (e: unknown) => {
+          if (!done.signal.aborted) this.emit("session", { message: `${s.id}: its until condition is no longer watched (${StagehandError.from(e).message}); continue by hand` });
+        },
+      );
+    }
+
+    const a = await answered;
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
+    done.abort();
+    this.pauses.delete(s.id);
+    if (!this.pauses.size && this.heldMs !== null) {
+      const left = this.heldMs;
+      this.heldMs = null;
+      this.startRunTimer(left);
+    }
+    rec.durationMs = Date.now() - rec.startedAt;
+    const errors = pause.errors ? { errors: pause.errors } : {};
+    this.emit("run.resumed", { runId: this.id, stepId: s.id, action: a.action, by: a.by, note: a.note ?? null, waitedMs: rec.durationMs, ...errors });
+    if (s.save) this.vars[s.save] = a.note ?? "";
+
+    if (a.action === "stop") this.abortRun("cancelled");
+    if (a.action === "stop" || a.action === "aborted") {
+      this.skipStep(s.id, a.action === "stop" ? `stopped by the ${a.by}` : "aborted");
+      return "cancelled";
+    }
+    if (a.action === "continue" || (a.action === "timeout" && n.onTimeout === "continue")) {
+      rec.value = { by: a.by, ...(a.note ? { note: a.note } : {}), ...errors };
+      rec.status = "passed";
+      this.stepEvent(rec, "step.passed", { durationMs: rec.durationMs, value: rec.value, origin: "daemon" });
+      return "passed";
+    }
+    this.failStep(
+      s.id,
+      a.action === "problem"
+        ? { code: "ASSERTION_FAILED", message: `the ${a.by} reported a problem${a.note ? `: ${a.note}` : ""}` }
+        : { code: "TIMEOUT", message: `nobody continued within ${formatDuration(s.timeoutMs)}` },
+    );
+    return rec.soft ? "passed" : "failed";
+  }
+
+  /** Resolves true once a pause's `until` condition holds. */
+  private async watchUntil(u: PlanStep, pause: PlanStep, signal: AbortSignal): Promise<boolean> {
+    if (u.daemon) {
+      const from = this.logs.length;
+      const params = substituteVars(u.params, this.vars) as Record<string, unknown>;
+      while (!signal.aborted) {
+        if (evaluateLogCondition(u.name!, params, this.logs.slice(from)).ok) return true;
+        await sleep(100);
+      }
+      return false;
+    }
+    const node = this.resolveNode(u.target);
+    if (!node) throw new StagehandError("RESOLVE_FAILED", `no ${targetKey(u.target)} node attached`);
+    const params: RunSegmentParams = {
+      runId: this.id,
+      segmentId: u.id,
+      vars: { ...this.vars },
+      actors: { ...(this.plan?.actors ?? {}) },
+      steps: [this.toWire(u)],
+    };
+    signal.addEventListener("abort", () => void this.deps.registry.send(node.nodeId, "cancel", { segmentId: u.id }, { timeoutMs: 5_000 }).catch(() => {}), { once: true });
+    const res = (await this.deps.registry.send(node.nodeId, "run_segment", params, {
+      timeoutMs: pause.timeoutMs + DAEMON_TIMEOUT_SLACK_MS,
+      startGraceMs: SEGMENT_START_GRACE_MS,
+      signal,
+      abortQueuedOnly: true,
+    })) as RunSegmentResult;
+    const r = res.steps[0];
+    if (r?.status === "failed") throw new StagehandError(r.error?.code ?? "INTERNAL", r.reason ?? r.error?.message ?? "it failed");
+    return r?.status === "passed";
+  }
+
   private async runParallel(n: ParallelNode, signal: AbortSignal): Promise<Outcome> {
     if (n.ifVar && !isTruthy(this.vars[n.ifVar])) {
       for (const b of n.branches) this.skipNodes(b, "if");
@@ -956,6 +1132,7 @@ export class Run {
       errors: this.errors,
       warnings: this.warnings,
       logCounts,
+      paused: this.paused(),
     };
   }
 

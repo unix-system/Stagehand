@@ -11,6 +11,7 @@
 ]]
 
 local Env = require(script.Parent.Parent.Env)
+local Kit = require(script.Parent.Kit)
 
 local InputOverlay = {}
 InputOverlay.__index = InputOverlay
@@ -90,28 +91,6 @@ local function tween(inst: Instance, seconds: number, props: { [string]: any }, 
 	return nil
 end
 
-local function parentGui(gui: ScreenGui): boolean
-	local core = Env.service("CoreGui")
-	if core then
-		local ok = pcall(function()
-			gui.Parent = core
-		end)
-		if ok and gui.Parent == core then
-			return true
-		end
-	end
-	local players = Env.service("Players")
-	local lp = players and players.LocalPlayer
-	local pg = lp and lp:FindFirstChildOfClass("PlayerGui")
-	if pg then
-		local ok = pcall(function()
-			gui.Parent = pg
-		end)
-		return ok and gui.Parent == pg
-	end
-	return false
-end
-
 local function build()
 	local self = setmetatable({ trails = {}, held = {}, caps = {}, moveTick = 0, cursorFades = {} }, InputOverlay)
 	local gui = new("ScreenGui", {
@@ -121,7 +100,7 @@ local function build()
 		ResetOnSpawn = false,
 		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 	}) :: ScreenGui
-	if not parentGui(gui) then
+	if not Kit.overGame(gui) then
 		gui:Destroy()
 		error("no CoreGui or PlayerGui to parent the overlay to")
 	end

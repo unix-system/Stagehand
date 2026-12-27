@@ -2,7 +2,7 @@
 // Shapes come from packages/mcp/src/engine/types.ts (PartialRunResult,
 // StepRecord, RunEvent) and server/tools.ts (result text trailers).
 
-import type { LiveRun, LogLine, RunFailure, RunHistoryEntry, RunStatus, StepStatus, StepView } from '../types'
+import type { LiveRun, LogLine, RunFailure, RunHistoryEntry, RunPause, RunStatus, StepStatus, StepView } from '../types'
 import { tag } from './format'
 
 type Loose = Record<string, unknown>
@@ -84,6 +84,20 @@ function toFailure(raw: unknown): RunFailure | null {
   return { step: str(f.step), display: str(f.display), reason, hint: str(f.hint) }
 }
 
+function toPause(raw: unknown): RunPause | null {
+  const p = obj(raw)
+  const stepId = str(p?.stepId)
+  if (!p || !stepId) return null
+  const index = num(obj(p.actor)?.playerIndex)
+  return {
+    stepId,
+    message: str(p.message) ?? '',
+    tag: index === null ? null : `P${index}`,
+    until: str(p.until),
+    leftMs: Math.max(0, (num(p.timeoutMs) ?? 0) - (num(p.elapsedMs) ?? 0)),
+  }
+}
+
 /**
  * Build the live view from a `get_run format:"json"` body. Carries over the
  * poller-owned fields (`logs`, `lastSeq`, `launchMessage`, `suite`, `dir`) from `prev`.
@@ -124,6 +138,7 @@ export function toLive(raw: unknown, prev: LiveRun | null, now: number): LiveRun
     finished: steps.filter((s) => s.status !== 'pending' && s.status !== 'running').length,
     counts,
     steps,
+    paused: status === 'running' ? toPause(r.paused) : null,
     failure: toFailure(r.failure),
     softFailures: Array.isArray(r.softFailures) ? r.softFailures.length : 0,
     lastSeq: same?.lastSeq ?? 0,

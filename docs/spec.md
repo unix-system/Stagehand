@@ -46,9 +46,10 @@ For `do`, `wait`, and `expect`, other keys are parameters of the named action or
 | Verb | Value | Meaning |
 |---|---|---|
 | `do` | action name | perform; fails if the action errors or exceeds `timeout` |
-| `wait` | condition name | block until true; fail at `timeout` |
+| `wait` | condition name, or a duration | block until true; fail at `timeout`. A duration (`wait: 8s`) is short for `do: session.wait` |
 | `expect` | condition name | assert now; with `within`, poll until true for that long; failure aborts unless `soft` |
 | `lua` | string, or `{ code, returns? }` | Lua action. Runs on the resolved node with `actor, player, character, vars` in scope; return value can be `save`d |
+| `pause` | text for the user | wait until the user at Studio continues; see [Pauses](#pause) |
 | `parallel` | array of branches; a branch is a step list or a single step | branches run at the same time, then join; the first non-soft failure cancels the others |
 | `each` | `{ actors: [names] \| "all", steps: [...] }` | run `steps` once per actor with `as` bound (sequentially, in listed order) |
 | `use` | fragment name | Insert a named step list (`fragments:` in this file, else `playtests/_shared/<name>.fragment.yaml`); modifiers: `as` (actor for steps that name none), `vars` (map substituted into the fragment's steps), `soft`, `label`, `if` |
@@ -67,13 +68,47 @@ Add a `label` to each Lua step. Without a label, the display shows `lua: <code�
 | `within` | duration | expect | wait-then-assert window; if omitted, compare immediately |
 | `soft` | boolean | all | Stagehand records the failure and continues the run |
 | `label` | string | all | display name in reports and the Studio progress widget; recommended for every `lua` step |
-| `save` | var name | do/lua | store the return value in `vars[save]`; vars are run-wide, so a `save` inside `each` is overwritten by every later actor (the last value stays) — read it inside the same iteration or use different names |
+| `save` | var name | do/wait/expect/lua/pause | store the return value (for a condition: the value that it observed; for a pause: the user's note) in `vars[save]`; vars are run-wide, so a `save` inside `each` is overwritten by every later actor (the last value stays) — read it inside the same iteration or use different names |
 | `if` | `"$var"` | all | skip (reported `step.skipped`, reason `if`) when the var is falsy (`nil`, `false`, `0`, `""`) |
 | `with` | map | do/wait/expect | parameters that override flat parameters; necessary when a parameter name is also a modifier (`label`, `timeout`, `as`, …) |
 
 Actions such as `character.moveTo` use the step's `timeout` field. They do not have a separate timeout parameter.
 The report shows Lua return values and non-nil action return values, including without `save`.
 Use `save` to store the value for later `$name` references.
+
+Stagehand does not replace `$name` inside Lua code. Read a variable as `vars.name`. Validation gives a warning for this error.
+
+### Pauses {#pause}
+
+A `pause` step stops the run and asks the user at Studio to do something, for example to try a change.
+The text appears in the **Stagehand Progress** panel and in a banner in the game view.
+The user selects **Continue** (or Ctrl+Enter), or **Report a problem** with a note.
+
+```yaml
+- pause: Try the new dash. Is it fast enough?
+  as: p1                     # optional: the banner appears in this player's window
+  until: { wait: character.near, as: p1, to: [0, 5, 40], radius: 8 }   # optional: continue without a click
+  timeout: 5m                # default 15m
+  onTimeout: continue        # default fail
+  save: feedback             # the user's note
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `pause` | — | what the user must do or examine; write a full sentence |
+| `as` | all windows | the player who must act. The banner appears only in that player's window |
+| `until` | — | a `wait` step; the run continues when its condition is true. It cannot contain `timeout`, `if`, `soft`, or `save` |
+| `timeout` | `15m` | how long the run waits |
+| `onTimeout` | `fail` | `fail` or `continue` at the time limit |
+
+`soft`, `label`, `save`, and `if` work as in other steps.
+
+- **Continue** passes the step. **Report a problem** fails it with the note as the reason. With `soft: true`, the run continues after the failure.
+- **Stop run** cancels the run. Teardown still runs.
+- The run's `timeout` does not include the pause.
+- Error logs during a pause do not fail the run. The step's value gives their number.
+- `run_suite` skips pauses, unless it gets `pauses: wait`. `run_test` and `run_steps` accept `pauses: skip`.
+- A headless Studio has no user, so Stagehand skips pauses there. A skipped pause does not fail the run.
 
 ### Fragments
 

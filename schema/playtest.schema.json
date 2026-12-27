@@ -258,6 +258,9 @@
           "$ref": "#/$defs/luaStep"
         },
         {
+          "$ref": "#/$defs/pauseStep"
+        },
+        {
           "$ref": "#/$defs/parallelStep"
         },
         {
@@ -336,6 +339,11 @@
               {
                 "required": [
                   "use"
+                ]
+              },
+              {
+                "required": [
+                  "pause"
                 ]
               }
             ]
@@ -423,6 +431,11 @@
                 "required": [
                   "use"
                 ]
+              },
+              {
+                "required": [
+                  "pause"
+                ]
               }
             ]
           }
@@ -430,9 +443,14 @@
       ],
       "properties": {
         "wait": {
-          "type": "string",
+          "description": "A condition name, or a duration (\"8s\", 2) to sleep, which is short for `do: session.wait`.",
+          "type": [
+            "string",
+            "number"
+          ],
           "minLength": 1,
-          "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+          "minimum": 0,
+          "pattern": "^([A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*|\\d+(\\.\\d+)?(ms|s|m))$"
         },
         "as": {
           "$ref": "#/$defs/actorName"
@@ -449,6 +467,9 @@
         "label": {
           "type": "string",
           "description": "Display name in reports and the Studio progress widget. Optional, recommended for every lua step."
+        },
+        "save": {
+          "$ref": "#/$defs/ident"
         },
         "if": {
           "$ref": "#/$defs/varRef"
@@ -497,6 +518,11 @@
                 "required": [
                   "use"
                 ]
+              },
+              {
+                "required": [
+                  "pause"
+                ]
               }
             ]
           }
@@ -526,6 +552,9 @@
         "label": {
           "type": "string",
           "description": "Display name in reports and the Studio progress widget. Optional, recommended for every lua step."
+        },
+        "save": {
+          "$ref": "#/$defs/ident"
         },
         "if": {
           "$ref": "#/$defs/varRef"
@@ -578,6 +607,50 @@
         },
         "timeout": {
           "$ref": "#/$defs/duration"
+        },
+        "soft": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string",
+          "description": "Display name in reports and the Studio progress widget. Optional, recommended for every lua step."
+        },
+        "save": {
+          "$ref": "#/$defs/ident"
+        },
+        "if": {
+          "$ref": "#/$defs/varRef"
+        }
+      }
+    },
+    "pauseStep": {
+      "type": "object",
+      "required": [
+        "pause"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "pause": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What the person at Studio should do or look at. The run waits until they press Continue, or `until` becomes true."
+        },
+        "as": {
+          "$ref": "#/$defs/actorName"
+        },
+        "until": {
+          "$ref": "#/$defs/waitStep",
+          "description": "A wait step; the run also continues by itself once its condition is true."
+        },
+        "timeout": {
+          "$ref": "#/$defs/duration"
+        },
+        "onTimeout": {
+          "enum": [
+            "fail",
+            "continue"
+          ],
+          "default": "fail"
         },
         "soft": {
           "type": "boolean"

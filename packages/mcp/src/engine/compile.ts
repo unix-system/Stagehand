@@ -5,7 +5,7 @@ import { ALL_MODIFIERS, COMMON_MODIFIERS } from "../spec/modifiers.js";
 import { formatPath, type PathPart } from "../spec/schema.js";
 import { suggest } from "../spec/suggest.js";
 import type { Diagnostic, PlaytestSpec, SessionSpec, Step } from "../spec/types.js";
-import { collectVarRefs, parseDuration, substituteVars, varRefName } from "../spec/values.js";
+import { collectVarRefs, isDurationString, parseDuration, substituteVars, varRefName } from "../spec/values.js";
 import {
   type NodeTarget,
   type NormalizedSession,
@@ -19,6 +19,8 @@ import {
 
 export const DEFAULT_STEP_TIMEOUT_MS = 10_000;
 export const DEFAULT_RUN_TIMEOUT_MS = 60_000;
+/** How long a `pause` waits for the person at Studio. */
+export const DEFAULT_PAUSE_TIMEOUT_MS = 15 * 60_000;
 
 export interface CompileOptions {
   /** Extra vars (e.g. run_steps vars) merged over spec.vars. */
@@ -48,8 +50,8 @@ interface Inherited {
 
 const MODIFIERS: Record<"do" | "wait" | "expect", Set<string>> = {
   do: new Set([...COMMON_MODIFIERS, "save", "with"]),
-  wait: new Set([...COMMON_MODIFIERS, "with"]),
-  expect: new Set([...COMMON_MODIFIERS, "within", "with"]),
+  wait: new Set([...COMMON_MODIFIERS, "save", "with"]),
+  expect: new Set([...COMMON_MODIFIERS, "save", "within", "with"]),
 };
 
 export function normalizeSession(s: SessionSpec | undefined, errors?: Diagnostic[]): NormalizedSession {
@@ -236,8 +238,72 @@ class Compiler {
       if (ifVar) return [{ kind: "group", stepId: id, label, soft, ifVar, children: merge(items) }];
       return items;
     }
-    const step = this.compileAtom(s, phase, id, parts, inh, ifVar, soft, label);
-    return step ? [{ kind: "atom", step }] : [];
+    if ("pause" in s) return this.compilePause(s, phase, id, parts, inh, ifVar, soft, label);
+    const step = this.compileAtom(sleepStep(s), phase, id, parts, inh, ifVar, soft, label);
+    if (!step) return [];
+    this.allSteps.push(step);
+    return [{ kind: "atom", step }];
+  }
+
+  private compilePause(
+    s: Step,
+    phase: Phase,
+    id: string,
+    parts: PathPart[],
+    inh: Inherited,
+    ifVar: string | null,
+    soft: boolean,
+    label: string | null,
+  ): PlanNode[] {
+    const asName = typeof s.as === "string" ? s.as : inh.as;
+    const playerIndex = asName ? this.actors[asName] : undefined;
+    if (asName && playerIndex === undefined) {
+      this.err([...parts, "as"], this.unknownActor(asName));
+      return [];
+    }
+    let timeoutMs = DEFAULT_PAUSE_TIMEOUT_MS;
+    if (s.timeout !== undefined) {
+      try {
+        timeoutMs = parseDuration(s.timeout);
+      } catch (e) {
+        this.err([...parts, "timeout"], (e as Error).message);
+      }
+    }
+    let until: PlanStep | null = null;
+    if (s.until) {
+      const u = s.until as Step;
+      for (const k of ["timeout", "if", "soft", "save"]) {
+        if (k in u) this.err([...parts, "until", k], `${k} is not allowed inside until; put it on the pause step`);
+      }
+      if (sleepStep(u) !== u) {
+        this.err([...parts, "until", "wait"], "until needs a condition; to continue after a fixed time use timeout with onTimeout: continue");
+        return [];
+      }
+      until = this.compileAtom({ ...u, timeout: `${timeoutMs}ms` }, phase, `${id}.until`, [...parts, "until"], { as: asName, soft: false }, null, false, null);
+      if (!until) return [];
+    }
+    const message = String(s.pause);
+    const actor = asName && playerIndex !== undefined ? { name: asName, playerIndex } : null;
+    const step: PlanStep = {
+      id,
+      verb: "pause",
+      name: null,
+      params: { message },
+      timeoutMs,
+      withinMs: null,
+      soft,
+      actor,
+      label,
+      save: typeof s.save === "string" ? s.save : null,
+      phase,
+      context: "edit",
+      target: { role: "edit" },
+      ifVar,
+      daemon: true,
+      display: label ?? `pause: ${collapseCode(message, 80)}${actor ? ` as ${actor.name}` : ""}`,
+    };
+    this.allSteps.push(step);
+    return [{ kind: "pause", step, until, onTimeout: s.onTimeout === "continue" ? "continue" : "fail", ifVar }];
   }
 
   private ifVar(s: Step, parts: PathPart[]): string | null {
@@ -290,10 +356,6 @@ class Compiler {
       const mods = MODIFIERS[verb];
       for (const [k, v] of Object.entries(s)) {
         if (k === verb || mods.has(k)) continue;
-        if (k === "save") {
-          this.err([...parts, k], "save is only allowed on do/lua steps");
-          continue;
-        }
         if (k === "within") {
           this.err([...parts, k], "within is only allowed on expect steps");
           continue;
@@ -453,6 +515,10 @@ class Compiler {
     if (this.errors.length > errCount) return null;
     // Lua steps read badly as "lua lua as p1": show the code (collapsed) and ask for a label.
     const isLua = verb === "lua" || name === "lua";
+    if (isLua) {
+      const used = [...String(params.code ?? "").matchAll(/\$([A-Za-z_]\w*)/g)].map((m) => m[1]!).filter((v) => v in this.vars || this.savedNames.has(v));
+      for (const v of new Set(used)) this.warn(parts, `$${v} is not replaced inside lua code; read it as vars.${v}`);
+    }
     if (isLua && label === null) {
       this.warn(parts, `${verb === "lua" ? "lua" : `${verb}: lua`} step has no label; add label: "<what it does or checks>" so reports and the Studio progress widget read well`);
     }
@@ -480,9 +546,16 @@ class Compiler {
       daemon,
       display,
     };
-    this.allSteps.push(step);
     return step;
   }
+}
+
+/** `wait: 8s` is short for `do: session.wait, duration: 8s`; other steps are returned as they are. */
+function sleepStep(s: Step): Step {
+  const w = s.wait;
+  if (typeof w !== "number" && !(typeof w === "string" && isDurationString(w))) return s;
+  const { wait: _, ...rest } = s;
+  return { do: "session.wait", duration: w, ...rest };
 }
 
 /** One line of Lua for a display name: whitespace collapsed, `return ` dropped, cut at 48 chars. */

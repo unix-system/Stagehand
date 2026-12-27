@@ -39,13 +39,17 @@ function SpawnService.hasSpawned(player: Player?): boolean
 	return humanoid ~= nil and humanoid.Health > 0
 end
 
--- Back to the lobby: clear Hostile tags, teams and characters.
+-- Back to the lobby: clear Hostile tags, teams, characters and tools (the hotbar would cover the SpawnButton).
 function SpawnService.reset()
 	for _, tagged in CollectionService:GetTagged("Hostile") do
 		CollectionService:RemoveTag(tagged, "Hostile")
 	end
 	for _, player in Players:GetPlayers() do
 		player.Team = nil
+		local backpack = player:FindFirstChildOfClass("Backpack")
+		if backpack then
+			backpack:ClearAllChildren()
+		end
 		if player.Character then
 			player.Character:Destroy()
 			player.Character = nil

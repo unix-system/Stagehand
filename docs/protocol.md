@@ -6,7 +6,7 @@ Nodes attach to the broker, request commands, send results, and report events.
 | Item | Value |
 |---|---|
 | Base URL | `http://127.0.0.1:<port>/v1` |
-| Port | range `45491`–`45500`: the daemon binds the first free port in it (`--port` / `STAGEHAND_PORT` move the range start); the edit node attaches to every live daemon in the range (plugin setting `Stagehand.Port` moves its range start); server/client nodes attach only to the daemon that launched them (see "Multiple daemons and Studio instances") |
+| Port | range `45491`–`45500`: the daemon binds the first free port in it when a tool needs Studio and native found none (`--port` / `STAGEHAND_PORT` move the range start); the edit node attaches to every live daemon in the range (plugin setting `Stagehand.Port` moves its range start); server/client nodes attach only to the daemon that launched them (see "Multiple daemons and Studio instances") |
 | Bind | `127.0.0.1` only |
 | Encoding | JSON, UTF-8, `Content-Type: application/json` |
 | `protocolVersion` | `1` (broker rejects a mismatch with `400 BAD_REQUEST`) |
@@ -23,6 +23,7 @@ Nodes attach to the broker, request commands, send results, and report events.
 | `POST /v1/result` | node → broker | `200 {ok:true}` | `200` also for an identical retry of an accepted result (receipt kept 30 s, 256 per node); `404 BAD_REQUEST` unknown or expired commandId (late result after a daemon timeout/cancel; the node ignores it); `409 BAD_REQUEST` same commandId with different contents (first result is kept); `410` |
 | `POST /v1/events` | node → broker | `200 {ack:<lastSeq>}` | `410` |
 | `GET /v1/health` | anyone | `200` health | — |
+| `POST /v1/yield` | another daemon | `200 {released}`; with `true` the broker closes its listener after the answer | — |
 
 All non-2xx bodies are `{ "error": ErrorObject }`.
 
@@ -43,11 +44,23 @@ A server or client node can attach without a session ID. The broker marks it `or
 Each MCP client runs a separate daemon. Multiple Studio windows can connect to these daemons.
 
 - A daemon selects the first available port in `45491`–`45500`. It reports the port in `stagehand_status` and `health`. It skips ports used by other processes.
+- A daemon holds no port and no Studio connection until a tool needs Studio. It looks for native links first. It opens the HTTP broker when no suitable Studio has one, and before each native launch (test peers fall back to HTTP). See [Port allocation](#port-allocation).
 - The edit plugin keeps one node per port in the range. Each node retries attachment with backoff. Thus, every daemon can see every open Studio instance.
-- Use `--place` or `STAGEHAND_PLACE` to select a place ID or case-insensitive part of a place name. Without a selection, the daemon uses the most recently attached edit node. Status lists all edit nodes.
+- To select a Studio, use the `place` argument of a tool, `--place`, or `STAGEHAND_PLACE`. The value is a place ID or a case-insensitive part of a place name. The daemon never replaces a selected place with a different open Studio.
+- Without a selection, the daemon prefers the Studio that matches the project. It compares the place ID and name with the project folder and its `*.project.json` files (`placeId`, `servePlaceIds`, `name`). Without a match, it uses the most recently attached edit node. Status lists all edit nodes.
 - The test arguments contain the launching daemon's port. Server and client nodes connect only to that port. They use `Stagehand.SessionPort` if the arguments are unavailable. A different daemon cannot see or stop these nodes. Studio rejects a new launch with `SESSION_ERROR` while a test is active. The edit node first waits up to 10 seconds for the previous test to stop.
 - A restarted daemon can reuse its previous port. A remaining session then reattaches as an untracked session. Before a new launch, the daemon sends `end_session` to its server node. It waits up to 20 seconds for `session.ended`. The edit node's `RunService:Stop()` ends only Run mode. Play and multiplayer use separate DataModels.
 - Every edit node in that Studio instance reports `session.ended`. Daemons ignore sessions that they do not own.
+
+### Port allocation {#port-allocation}
+
+1. The daemon tries each port of the range in order and keeps the first one that it can bind.
+2. If all ports are in use, it reads `/v1/health` on each port. A daemon that can release its port reports `idleMs`.
+3. It sends `POST /v1/yield` to these daemons, longest idle time first. A daemon answers `{ "released": true }` after 60 seconds without use, if it has no session and no run. It then closes its listener and detaches its HTTP nodes.
+4. If no daemon releases a port, `stagehand_status` lists the owner of each port.
+
+A daemon with a native link closes an unused HTTP port after 60 seconds. After 10 minutes without use (`--release-after`), a daemon releases its port and its Studio connections.
+The next tool that needs Studio opens them again. A daemon of an older version has no `idleMs`. It keeps its port until it stops.
 
 ## Attach
 
@@ -79,7 +92,7 @@ Request:
 | `userId` | integer \| null | client only; Studio test users are negative |
 | `playerIndex` | null | always null from nodes; the broker assigns it |
 | `pluginVersion` | string | semver |
-| `transport` | `"http" \| "remote"` | `remote` = client node relayed through the server node (play clients cannot use HttpService) |
+| `transport` | `"http" \| "remote" \| "native" \| "studiomcp"` | `remote` = client node relayed through the server node (play clients cannot use HttpService); `native` = [plugin channel](#native-transport); `studiomcp` = [headless Studio](#headless-transport) |
 | `instanceId` | string, optional | random per plugin Node, stable across its re-attaches |
 
 Response:
@@ -175,7 +188,7 @@ A failed step is **not** a command error: `run_segment` returns `ok:true` with `
 | `catalog` | any | `{}` | `{ "entries": [CatalogEntry…] }` (static + live `game.*`, shape of `schema/catalog.json` entries) |
 | `inspect` | any | `{ "path"?: string, "tag"?: string, "className"?: string, "depth": 1, "limit": 200 }` (exactly one of path/tag/className) | `{ "nodes": [InspectNode…], "truncated": false }` |
 | `eval` | any | `{ "code": string, "env": { "actor"?: Actor, "vars"?: object } }` | `{ "value": any, "logs": [LogEvent…] }` |
-| `launch_session` | edit | `{ "sessionId": string, "mode": "run" \| "play" \| "multiplayer", "players": 0..8 }` | `{ "accepted": true }` (immediately; readiness = `session.ready` event) |
+| `launch_session` | edit | `{ "sessionId": string, "mode": "run" \| "play" \| "multiplayer", "players": 0..8, "port"?: number }` | `{ "accepted": true }` (immediately; readiness = `session.ready` event). `port` is the daemon's HTTP port. A native Edit node passes it to the test, so that its nodes can fall back to HTTP |
 | `end_session` | server (edit fallback) | `{ "sessionId": string, "result"?: "passed" \| "failed", "abandon"?: boolean }` | `{ "ended": boolean, "via": "EndTest" \| "RunService.Stop", "reason"?: string, "abandoned"?: boolean }` — the edit fallback answers `ended: false` with a `reason` for a Play/multiplayer test, which `RunService:Stop()` cannot end. `abandon` (edit only): the daemon gave up on a launch whose server node never attached; the Launcher forgets that session (`current` → `null`, `last.result` = `"abandoned: …"`) so the next `launch_session` is not refused for a test with no confirmed start |
 | `launcher_status` | edit | `{}` | `{ "current": { sessionId, mode, players, port, startedAt } \| null, "last": { sessionId, ok, result, endedAt, elapsedMs } \| null }` — the shared Launcher's active Studio test (any daemon's test) |
 | `add_players` | server | `{ "count": 1..7 }` | `{ "requested": 1 }` |
@@ -212,6 +225,17 @@ The `elapsedMs` field gives elapsed time at the snapshot. The widget continues t
 The `timeoutMs` field gives the time limit. The `durationMs` field gives the final duration.
 Older fields retain their meanings. Plugins ignore unknown fields.
 
+While the run waits in a [`pause` step](spec.md#pause), the snapshot also has a `pause` object:
+
+```json
+{ "pause": { "stepId": "steps.5", "message": "Try the new dash.", "actor": { "name": "p1", "playerIndex": 1 },
+             "until": "character.near as p1", "elapsedMs": 4200, "timeoutMs": 900000 } }
+```
+
+The edit widget, each client widget, and a banner in the client's game view show the message.
+The banner appears only in the window of the `actor`, or in all client windows without an actor. All widgets have the buttons.
+The node sends the answer as a `pause.response` event. The next snapshot has no `pause` object.
+
 For `launch_session`, the edit node stores `Stagehand.Session` and `Stagehand.SessionPort`.
 It starts the selected method in a new thread: `ExecuteRunModeAsync(args)`, `ExecutePlayModeAsync(args)`, or `ExecuteMultiplayerTestAsync(players, args)`.
 The arguments contain `stagehand = { sessionId, port, mode, players }`.
@@ -221,8 +245,8 @@ Run mode uses the edit DataModel, so its plugin also hosts the server node.
 When `Execute*Async` returns, the edit node clears its settings unless a newer launch owns them.
 It then reports `session.ended`.
 
-An accepted launch has two time limits. The server node must attach in 30 seconds or less. The `session.ready` event must arrive in 60 seconds or less.
-Multiplayer limits are 1.5 times longer. Studio normally starts a test in 3–6 seconds.
+An accepted launch has two time limits. The server node must attach in 90 seconds or less (`--launch-timeout`). The `session.ready` event must arrive 30 seconds after that limit, or earlier.
+Multiplayer limits are 1.5 times longer. Studio normally starts a test in 3–6 seconds. A large place can need more than 30 seconds.
 Background pauses, dialogs, or an unfinished previous session can delay launch.
 
 Either timeout causes `SESSION_ERROR`. The daemon sends `end_session` to the server, or to the edit node with `abandon: true`.
@@ -315,6 +339,7 @@ The daemon evaluates some steps without sending them to a node. It reports the s
 | `if: $var` (any step, `parallel`, `each`) | the daemon compares this value with the run's variables immediately before it sends the step's segment; falsy (`null`, `false`, `0`, `""`, missing; same rule on nodes) → every step in scope is `skipped` with reason `if`; a step carrying `if` is dispatched as its own segment |
 | `wait`/`expect` `log.noErrors`, `log.matches` with `scope: all` (the default) | evaluated over the run's collected `log` events from every node of the session (after a 150 ms settle, polling until `timeoutMs`/`withinMs`) |
 | `log.*` with `scope: server` / `client` | sent to that node like any condition (node-side buffer, see above) |
+| `pause` | waits for a `pause.response` event, `resume_run`, or its `until` condition. The daemon sends `until` as a segment with one `wait` step and the ID `<stepId>.until`, and cancels it when the pause ends. The time limit of the run does not include the pause. Error logs during a pause do not fail the run |
 
 The node does steps in order. It resolves remaining `$name` references from `params.vars` and values saved earlier in the segment.
 On a non-soft failure, the node stops. It marks the remaining steps `skipped` with reason `aborted`.
@@ -395,7 +420,10 @@ The response acknowledges the sequence number, for example `{ "ack": 103 }`. The
 | `step.failed` | node | `…stepId`, `durationMs`, `reason` (string), `expected` (any), `actual` (any), `error` (ErrorObject) |
 | `step.skipped` | node or daemon | `…stepId`, `reason: "if" \| "aborted"` |
 | `log` | node (`LogService.MessageOut`) | `level: "info" \| "warn" \| "error"`, `message`, `node` (nodeId), `stepId \| null` |
+| `pause.response` | edit or client node, when the user answers a pause | `runId`, `stepId`, `action: "continue" \| "problem" \| "stop"`, `note?` (string) |
 | `run.started` / `run.finished`, `step.cancelled` | daemon only (never in HTTP messages; forwarded to MCP) | `runId`, `status?` |
+| `run.paused` | daemon only | `runId`, and the fields of the `pause` object above |
+| `run.resumed` | daemon only | `runId`, `stepId`, `action` (as above, or `timeout`, `aborted`), `by: "user" \| "agent" \| "condition" \| "timeout" \| "run"`, `note`, `waitedMs`, `errors?` (error logs during the pause) |
 
 The `catalogHash` is a lowercase SHA-1 hexadecimal value for the node's catalog entries, including live game hooks.
 The node sorts entries by name. Each line contains `name .. compactJson(params)`. The node joins lines with `"\n"`.
@@ -418,6 +446,10 @@ With `failOnError: true` the daemon fails the active step on any `log` with `lev
   "ok": true,
   "version": "0.1.0",
   "port": 45491,
+  "pid": 21480,
+  "root": "C:/Projects/MyGame",
+  "idleMs": 5200,
+  "route": null,
   "uptimeMs": 81234,
   "nodes": [
     { "nodeId": "n_1", "role": "edit", "placeId": 1234567890, "sessionId": null, "playerIndex": null, "playerName": null, "orphan": false, "lastSeenMs": 120 },
@@ -427,6 +459,9 @@ With `failOnError: true` the daemon fails the active step on any `log` with `lev
   "activeRun": null
 }
 ```
+
+The `root` is the project folder. The `idleMs` field gives the time since a tool last needed Studio. It is 0 during a session or run.
+The `route` is set while the daemon has a native link.
 
 Session `state` ∈ `launching | ready | resetting | ending | ended`. The daemon removes a node after 60 s without a poll.
 
@@ -445,9 +480,10 @@ daemon ⇄ authenticated pipe (one per daemon per Edit PID) ⇄ bridge channel s
 **Selection.** `--transport native|http|auto` on the daemon (default `auto`; `STAGEHAND_TRANSPORT`), and the
 plugin setting `Stagehand.Transport` / `Config.TRANSPORT`. `http` serves only the broker; `native` runs no
 broker at all and the plugin issues no HTTP request of any kind (no health scan, attach, poll, event flush or
-result POST); `auto` runs both: the plugin uses native when the observer registers the endpoint within
-`Config.NATIVE_READY_WAIT` (6 s), else HTTP only. With native active it still scans the HTTP port range, so a
-daemon the channel cannot reach (e.g. one in WSL, or a second daemon whose pipe was refused) attaches over HTTP;
+result POST); `auto` prefers native on both sides. The daemon looks for native links first and opens the HTTP broker
+only if no suitable Studio has one, or as the fallback for a test. The plugin uses native when the observer registers
+the endpoint within `Config.NATIVE_READY_WAIT` (6 s), else HTTP only. With native active it still scans the HTTP port range, so a
+daemon the channel cannot reach (e.g. one whose pipe was refused) attaches over HTTP;
 `GET /v1/health` carries the daemon's `route`, and a port whose route already has a native session is skipped
 (one node per daemon). A daemon only puts `route` in attach-mode test args while a native link exists. A playtest DataModel follows the
 route in its test args and, in `auto`, falls back to HTTP when the Edit DataModel has no native hub.
@@ -506,6 +542,39 @@ Outcomes committed earlier are kept.
 **Status.** `stagehand_status` reports `transport` (mode, route) and, per Edit PID: state, bridge instance,
 endpoint generation, handle, sent sequence, inbound cursor, send backlog, nodes and last error. Credentials are
 never shown.
+
+**Daemons in WSL.** A Linux process cannot open a Windows named pipe. A daemon in WSL thus starts a small helper
+with the Windows `node.exe`. The helper loads the channel SDK and carries its calls over stdin and stdout. If Windows
+has no Node.js, `nativeError` says so and the daemon uses HTTP. `STAGEHAND_WINDOWS_NODE` sets the path of `node.exe`.
+
+**Connections.** A bridge accepts a limited number of clients. For a test, the daemon thus keeps only the link to the
+Studio that runs it. `stagehand_status` connects to all open Studios again.
+
+**Test panels.** Studio hides the panels that a plugin creates in a test DataModel, and the plugin cannot dock them. When a client
+attaches over a native link, the daemon uses the bridge's window control (`native_windows`). It shows the client's
+**Stagehand Progress** panel once, in the position of the Edit panel. It does this once per window, so a panel that
+the user closes stays closed.
+
+## Headless transport {#headless-transport}
+
+A headless Studio loads no plugins and blocks HTTP to `localhost`. For such a Studio, the daemon uses `StudioMCP`,
+the MCP server that Roblox installs with Studio. It is part of `--transport auto`, after native and before the wait for HTTP.
+
+```text
+daemon ⇄ stdio (MCP) ⇄ StudioMCP ⇄ headless Studio ⇄ injected node (one per DataModel)
+```
+
+- **Selection.** The daemon uses a headless Studio only if its place matches the project or the selected `place`. A different headless Studio can belong to another agent. `stagehand_status` lists it under `transport.headless`.
+- **Injection.** The build packs the plugin modules into `dist/headless.luau`. The daemon runs this file with `execute_luau` in the Edit, Server, and Client DataModels. It starts the same `Node` as the plugin, with `Transport/Mailbox.luau` as its transport.
+- **Messages.** The node keeps a mailbox in `_G`, one per daemon route. The daemon calls `deliver(first, messages)` to send and `poll(ack, wait)` to receive. Both directions number their messages and repeat unacknowledged ones. The messages are those of the native transport. Large messages use the same chunks.
+- **Session control.** The daemon starts and stops tests with `start_stop_play`. It answers `launch_session`, `end_session`, `launcher_status`, and `progress` itself. The nodes do not receive these commands.
+- **Run mode.** `RunService:Run()` does not restore the place in a headless Studio. Run mode is thus a Play test without its player.
+
+| Limit | Behavior |
+|---|---|
+| Studio permits one player | a session with 2–8 players fails with `SESSION_ERROR` |
+| No widgets, and no user | `pause` steps are skipped |
+| `StudioMCP` not found | set `STAGEHAND_STUDIO_MCP` to its path |
 
 ## Error object
 

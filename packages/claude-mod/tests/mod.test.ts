@@ -208,3 +208,54 @@ test('gives up after repeated daemon misses and says so', async ($, on) => {
   // Nothing was ever live, so there is no band to show the error in; the status line is clear.
   expect(statuses.at(-1)).toBeUndefined()
 })
+
+test('a paused run says what the user has to do, and Continue answers it', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const calls: Array<{ tool: string; args: Record<string, unknown> }> = []
+  const toasts: string[] = []
+  const statuses: Array<string | undefined> = []
+  let snapshot: Record<string, unknown> = run('r_0', 'passed', Date.now() - 60_000)
+  const pause = { stepId: 's2', message: 'Try the new dash', actor: null, until: 'character.near', elapsedMs: 5000, timeoutMs: 65_000 }
+  on('mcp.call', { server: 'stagehand', tool: 'get_run' }, () => mcpJson(snapshot))
+  on('mcp.call', { server: 'stagehand', tool: 'tail_run' }, () => mcpJson({ events: [], lastSeq: 1 }))
+  on('mcp.call', { server: 'stagehand', tool: 'resume_run' }, ($, e) => {
+    calls.push({ tool: e.tool, args: e.args })
+    snapshot = run('r_1', 'passed', Date.now())
+    return mcpJson({ runId: 'r_1', answered: 's2' })
+  })
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('command.register', ($, e) => ({ value: { command: e.name } }))
+  on('ui.status', ($, e) => {
+    statuses.push(e.text)
+    return { value: undefined }
+  })
+  on('ui.toast', ($, e) => {
+    toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('ui.notify', () => ({ value: { isSent: false as const, reason: 'no-surface' as const } }))
+  on('ui.open', () => ({ value: { isPlaced: true as const } }))
+  // The tool returns early when the run pauses; the poller goes on following it.
+  on('tool.call', { tool: 'mcp__stagehand__run_steps' }, () => {
+    snapshot = { ...run('r_1', 'running', Date.now()), paused: pause }
+    return { result: { ok: true }, text: 'paused\n\nrunId: r_1\nreport: C:/r_1' }
+  })
+
+  await $.session.start({ cwd: 'C:/proj', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__stagehand__run_steps', steps: 'x' })
+  await clock.advance(1300)
+  expect(toasts).toEqual(['spawn-two-players waits for you: Try the new dash'])
+  expect(statuses.at(-1)).toBe('stagehand ‖ spawn-two-players waits for you: Try the new dash')
+  const band = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', ...BAND })
+  expect(await band.find({ type: 'Text', text: /Try the new dash/ })).toBeDefined()
+  expect(await band.find({ type: 'Text', text: /press Continue in Studio, or it goes on by itself on character\.near · 1m 00s left/ })).toBeDefined()
+  const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', ...PANE })
+  expect(await pane.find({ type: 'Text', text: /YOUR TURN/ })).toBeDefined()
+  await pane.press({ key: 'continue' })
+  expect(calls).toEqual([{ tool: 'resume_run', args: { runId: 'r_1' } }])
+  await clock.advance(1300)
+  expect(await pane.find({ type: 'Button', text: /Continue/ })).toBeUndefined()
+  expect(toasts.at(-1)).toMatch(/passed/)
+  await pane.unmount()
+  await band.unmount()
+})

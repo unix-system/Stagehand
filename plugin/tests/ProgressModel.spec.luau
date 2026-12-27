@@ -119,4 +119,52 @@ describe("ProgressModel", function()
 		local f3 = PM.budget(1, nil)
 		eq(f3, 0)
 	end)
+
+	it("pause: whose turn it is, and where the banner goes", function()
+		local pause = {
+			stepId = "steps.1",
+			message = "Try the dash",
+			timeoutMs = 60000,
+			elapsedMs = 15000,
+			["until"] = "character.near",
+		}
+		local edit = PM.pauseView(pause, nil)
+		eq(edit.title, "YOUR TURN")
+		eq(edit.banner, false, "the Edit window has no game view to cover")
+		eq(edit.leftMs, 45000)
+		eq(edit.untilText, "Continues by itself on: character.near")
+		eq(PM.pauseView(pause, "client#1").banner, true)
+
+		pause.actor = { name = "p2", playerIndex = 2 }
+		pause["until"] = nil
+		eq(PM.pauseView(pause, nil).title, "PLAYER 2'S TURN")
+		eq(PM.pauseView(pause, "client#1").title, "PLAYER 2'S TURN")
+		eq(PM.pauseView(pause, "client#1").banner, false)
+		local mine = PM.pauseView(pause, "client#2")
+		eq(mine.title, "YOUR TURN")
+		eq(mine.banner, true)
+		eq(mine.untilText, "")
+		eq(PM.PAUSE_BUTTONS[1].action, "continue")
+	end)
+
+	it("layout: a low panel keeps the steps in view, and a pause comes first", function()
+		local tall = PM.layout(440, nil)
+		eq(tall.header, "full")
+		eq(tall.listTop, 96)
+		local low = PM.layout(100, nil)
+		eq(low.header, "line")
+		eq(low.listTop, 32)
+		local roomy = PM.layout(440, 180)
+		eq(roomy.header, "full")
+		eq(roomy.top, 96)
+		eq(roomy.cardHeight, 180)
+		eq(roomy.listTop, 284)
+		eq(PM.layout(230, 180).header, "line")
+		local tight = PM.layout(100, 180)
+		eq(tight.header, "none")
+		eq(tight.top, 0)
+		eq(tight.cardHeight, 100, "the card scrolls in what there is")
+		eq(PM.tightCard(100), true)
+		eq(PM.tightCard(440), false)
+	end)
 end)

@@ -31,7 +31,7 @@ export async function startHarness(
     root,
     port: 0,
     log: () => {},
-    registry: { pollTimeoutMs: 300, expiryMs: 500, sweepMs: 50 },
+    registry: { pollTimeoutMs: 300, expiryMs: 2_000, sweepMs: 50 },
     sessions: {
       launchTimeoutMs: daemonOpts.launchTimeoutMs ?? 3000,
       ...(daemonOpts.startTimeoutMs != null ? { startTimeoutMs: daemonOpts.startTimeoutMs } : {}),

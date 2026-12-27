@@ -1,5 +1,5 @@
 // Session manager: ensure a Studio test session for {mode, players}, reuse/reset, idle end, end_session.
-import type { NodeInfo, NodeRegistry, RegistryEvent } from "../broker/nodes.js";
+import { matchesPlace, type NodeInfo, type NodeRegistry, type RegistryEvent } from "../broker/nodes.js";
 import { type RunSegmentResult, type SessionPlayer, StagehandError, type WireStep } from "../broker/protocol.js";
 import type { NormalizedSession, SessionMode } from "./plan.js";
 
@@ -21,6 +21,11 @@ export function describeSessionEnd(ev: Record<string, unknown>): string {
 /** launch_session may queue in the plugin behind a test Studio is still closing (Launcher.STOP_GRACE = 20 s). */
 const LAUNCH_COMMAND_TIMEOUT_MS = 35_000;
 
+/** Time to see an externally launched test disappear after EndTest. */
+const EXTERNAL_END_WAIT_MS = 5_000;
+const NUDGE_EVERY_MS = 15_000;
+const NO_STUDIO = "no Studio edit node attached: open the place in Roblox Studio with the Stagehand plugin enabled";
+
 const secs = (ms: number): string => `${Number((ms / 1000).toFixed(1))}s`;
 
 export type SessionState = "launching" | "ready" | "resetting" | "ending" | "ended";
@@ -37,6 +42,9 @@ export interface SessionRecord {
   /** Test names whose setup already ran in this session (setup runs once per reused session). */
   setupDone: Set<string>;
   adopted: boolean;
+  /** Something else launched the test (attach mode), so the plugin's Launcher never reports how it ended. */
+  external?: boolean;
+  placeName?: string;
   endReason: string | null;
 }
 
@@ -57,11 +65,13 @@ export interface SessionManagerOptions {
   routeLinked?: () => boolean;
   /** Native transport: tell the Edit plugins a session is expected (attach mode). */
   announce?: (sessionId: string, mode: string, players: number) => void;
-  /** How long an accepted launch may take to become ready (default 60000; multiplayer gets 1.5x). */
+  /** Runs before Studio is asked to launch a test (the daemon opens what the test's nodes may need). */
+  beforeLaunch?: (players: number) => Promise<void>;
+  /** How long an accepted launch may take to become ready (default startTimeoutMs + 30000; multiplayer gets 1.5x). */
   launchTimeoutMs?: number;
   /**
    * How long an accepted launch may take for the test's server node to attach, i.e. for Studio to actually
-   * start the test (default 30000; multiplayer gets 1.5x). Studio usually takes 3-6 s.
+   * start the test (default 90000; multiplayer gets 1.5x). Usually 3-6 s, but a large place needs over 30 s.
    */
   startTimeoutMs?: number;
   idleTimeoutMs?: number;
@@ -116,8 +126,8 @@ export class SessionManager {
     private readonly registry: NodeRegistry,
     private readonly opts: SessionManagerOptions,
   ) {
-    this.launchTimeoutMs = opts.launchTimeoutMs ?? 60_000;
-    this.startTimeoutMs = opts.startTimeoutMs ?? Math.min(30_000, this.launchTimeoutMs);
+    this.launchTimeoutMs = opts.launchTimeoutMs ?? (opts.startTimeoutMs ?? 90_000) + 30_000;
+    this.startTimeoutMs = opts.startTimeoutMs ?? Math.min(90_000, this.launchTimeoutMs);
     this.idleTimeoutMs = opts.idleTimeoutMs ?? 120_000;
     this.endTimeoutMs = opts.endTimeoutMs ?? 10_000;
     this.resetTimeoutMs = opts.resetTimeoutMs ?? 30_000;
@@ -188,9 +198,9 @@ export class SessionManager {
   }
 
   /** Health / status view. */
-  list(): Array<{ sessionId: string; mode: string; players: number; state: SessionState }> {
+  list(): Array<{ sessionId: string; mode: string; players: number; state: SessionState; reason?: string }> {
     const all = [...this.ended.slice(-5), ...(this.session ? [this.session] : [])];
-    return all.map((s) => ({ sessionId: s.sessionId, mode: s.mode, players: s.players, state: s.state }));
+    return all.map((s) => ({ sessionId: s.sessionId, mode: s.mode, players: s.players, state: s.state, ...(s.endReason ? { reason: s.endReason } : {}) }));
   }
 
   private log(msg: string): void {
@@ -273,16 +283,27 @@ export class SessionManager {
     return true;
   }
 
+  /** The user has since chosen another open Studio (`place`) than the one this session runs in. */
+  private elsewhere(s: SessionRecord): boolean {
+    const wanted = this.registry.getPreferredPlace();
+    if (!wanted || s.placeName === undefined || !this.registry.preferredAttached()) return false;
+    return !matchesPlace(wanted, { placeId: s.placeId ?? 0, placeName: s.placeName });
+  }
+
   /** Ensure a session matching `cfg`; applies the reset policy when an existing session is reused. */
   async ensure(cfg: NormalizedSession, o: EnsureOptions = {}): Promise<SessionHandle> {
     this.clearIdle();
     if (cfg.mode === "edit") {
       const edit = this.registry.findEdit();
-      if (!edit)
-        throw new StagehandError("SESSION_ERROR", "no Studio edit node attached: open the place in Roblox Studio with the Stagehand plugin enabled");
+      if (!edit) throw new StagehandError("SESSION_ERROR", NO_STUDIO);
+      this.registry.pinEdit(edit);
       return { sessionId: null, mode: "edit", players: 0, placeId: edit.placeId, reused: false, record: null };
     }
     let s = this.session;
+    if (s && s.state !== "ended" && this.elsewhere(s)) {
+      await this.end("replaced by a session in another Studio");
+      s = this.session;
+    }
     if (s && s.state === "launching" && s.mode === cfg.mode && s.players === cfg.players) {
       await this.waitReady(s, o);
       s = this.session;
@@ -319,8 +340,9 @@ export class SessionManager {
       throw new StagehandError("BAD_PARAMS", "attach mode supports play and multiplayer; Run mode needs the plugin's own launcher (omit attach)");
     this.clearIdle();
     const edit = this.registry.findEdit();
-    if (!edit)
-      throw new StagehandError("SESSION_ERROR", "no Studio edit node attached: open the place in Roblox Studio with the Stagehand plugin enabled");
+    if (!edit) throw new StagehandError("SESSION_ERROR", NO_STUDIO);
+    this.registry.pinEdit(edit);
+    await this.opts.beforeLaunch?.(cfg.players);
     const mode = cfg.mode;
     const view = (s: SessionRecord, reused: boolean) => ({
       sessionId: s.sessionId,
@@ -340,7 +362,7 @@ export class SessionManager {
     });
     let s = this.session;
     if (s && s.state !== "ended") {
-      const same = s.mode === mode && s.players === cfg.players;
+      const same = s.mode === mode && s.players === cfg.players && !this.elsewhere(s);
       if (same && (s.state === "launching" || (s.state === "ready" && this.isLive(s)))) {
         if (s.state === "ready") this.scheduleIdle();
         return view(s, true);
@@ -359,6 +381,8 @@ export class SessionManager {
       sessionPlayers: [],
       setupDone: new Set(),
       adopted: false,
+      external: true,
+      placeName: edit.placeName,
       endReason: null,
     };
     this.session = s;
@@ -370,8 +394,8 @@ export class SessionManager {
   private async launch(cfg: NormalizedSession, o: EnsureOptions): Promise<SessionHandle> {
     const mode = cfg.mode as Exclude<SessionMode, "edit">;
     const edit = this.registry.findEdit();
-    if (!edit)
-      throw new StagehandError("SESSION_ERROR", "no Studio edit node attached: open the place in Roblox Studio with the Stagehand plugin enabled");
+    if (!edit) throw new StagehandError("SESSION_ERROR", NO_STUDIO);
+    this.registry.pinEdit(edit);
     const sessionId = `s_${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
     const s: SessionRecord = {
       sessionId,
@@ -384,14 +408,17 @@ export class SessionManager {
       sessionPlayers: [],
       setupDone: new Set(),
       adopted: false,
+      placeName: edit.placeName,
       endReason: null,
     };
     this.session = s;
     o.onProgress?.(`launching ${mode} session ${sessionId} with ${cfg.players} player(s)`);
     let accepted = false;
     try {
+      await this.opts.beforeLaunch?.(cfg.players);
       await this.endStrayTests(edit, o.signal);
-      const params = { sessionId, mode, players: cfg.players };
+      // `port` lets the test's nodes fall back to HTTP when this daemon's native channel fails them.
+      const params = { sessionId, mode, players: cfg.players, ...(this.opts.port ? { port: this.opts.port } : {}) };
       try {
         // The plugin may queue the launch behind a test Studio is still tearing down (up to its STOP_GRACE).
         await this.registry.send(edit.nodeId, "launch_session", params, { timeoutMs: LAUNCH_COMMAND_TIMEOUT_MS, signal: o.signal });
@@ -450,7 +477,7 @@ export class SessionManager {
    * Wait for the edit node to report session.ended for one of `ids`. `done` resolves true when the event
    * arrived, false on timeout (or an empty set); `cancel()` stops waiting early (resolves false).
    */
-  private waitSessionEnded(ids: Set<string>, timeoutMs: number): { done: Promise<boolean>; cancel: () => void } {
+  private waitSessionEnded(ids: Set<string>, timeoutMs: number, orDetached = false): { done: Promise<boolean>; cancel: () => void } {
     if (ids.size === 0) return { done: Promise.resolve(false), cancel: () => {} };
     let finish: (seen: boolean) => void = () => {};
     const done = new Promise<boolean>((resolve) => {
@@ -463,6 +490,7 @@ export class SessionManager {
       };
       off = this.registry.on((e) => {
         if (e.kind === "event" && e.event.type === "session.ended" && ids.has(String(e.event.sessionId))) finish(true);
+        if (orDetached && e.kind === "detached" && e.node.role === "server" && ids.has(String(e.node.sessionId))) finish(true);
       });
     });
     return { done, cancel: () => finish(false) };
@@ -523,19 +551,26 @@ export class SessionManager {
           );
         }, readyMs),
       );
+      const since = Date.now();
+      const nudge = () => {
+        const waited = secs(Math.round((Date.now() - since) / 1000) * 1000);
+        if (started()) o.onProgress?.(`waiting for session ${s.sessionId} (${waited}): ${this.readyProblems(s).join("; ")}`);
+        else o.onProgress?.(`still waiting for Studio to start test ${s.sessionId} (${waited}; a large place takes a while, but check that Studio shows no dialog)`);
+      };
+      const nudges = setTimeout(() => {
+        nudge();
+        timers.push(setInterval(nudge, NUDGE_EVERY_MS));
+      }, Math.min(10_000, Math.round(startMs / 3)));
+      timers.push(nudges);
       if (fresh && startMs < readyMs) {
-        const nudgeMs = Math.min(10_000, Math.round(startMs / 3));
         timers.push(
-          setTimeout(() => {
-            if (!started()) o.onProgress?.(`still waiting for Studio to start test ${s.sessionId} (is Studio paused in the background or showing a dialog?)`);
-          }, nudgeMs),
           setTimeout(() => {
             if (started()) return;
             finish(
               new StagehandError(
                 "SESSION_ERROR",
                 `Studio did not start test session ${s.sessionId} within ${secs(startMs)} (no server node attached). ` +
-                  "Studio may be paused in the background, showing a dialog, or still tearing down the previous test: bring Studio to the front and run again",
+                  "Studio may be showing a dialog, paused in the background, or still tearing down the previous test: bring it to the front and run again. If the place just loads slowly, start the daemon with a longer --launch-timeout",
               ),
             );
           }, startMs),
@@ -602,7 +637,8 @@ export class SessionManager {
     if (!s || s.state === "ended") return { ended: false, via: null, sessionId: null, studioStopped: false };
     s.state = "ending";
     // Subscribe before sending: a Run-mode test can end before the command result comes back.
-    const confirm = this.waitSessionEnded(new Set([s.sessionId]), this.sessionEndWaitMs);
+    // Nothing reports the end of a test another tool launched: there, watch its server node go away.
+    const confirm = this.waitSessionEnded(new Set([s.sessionId]), s.external ? Math.min(EXTERNAL_END_WAIT_MS, this.sessionEndWaitMs) : this.sessionEndWaitMs, s.external);
     let via: string | null = null;
     let hint: string | undefined;
     const params: Record<string, unknown> = { sessionId: s.sessionId };
@@ -644,7 +680,10 @@ export class SessionManager {
     if (!via && !hint) hint = `no node could end session ${s.sessionId} (server node gone, edit fallback failed); stop the test in Studio`;
     this.markEnded(s, reason);
     this.registry.dropSession(s.sessionId, "session ended");
-    if (via && !studioStopped && !(abandon && !server)) this.log(`session ${s.sessionId}: Studio did not confirm the end within ${this.sessionEndWaitMs}ms`);
+    if (via && !studioStopped && !(abandon && !server)) {
+      this.log(`session ${s.sessionId}: Studio did not confirm the end`);
+      if (s.external) hint = "EndTest was sent, but another tool launched this test, so Studio does not report its end here; check that tool before starting the next test";
+    }
     return { ended: via !== null, via, sessionId: s.sessionId, studioStopped, ...(hint ? { hint } : {}) };
   }
 

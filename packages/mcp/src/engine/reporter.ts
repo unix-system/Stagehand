@@ -77,6 +77,11 @@ export function renderMarkdown(r: RunResult | PartialRunResult, opts: { partial?
     `- Steps: ${r.counts.passed} passed, ${r.counts.failed} failed, ${r.counts.skipped} skipped${r.counts.cancelled ? `, ${r.counts.cancelled} cancelled` : ""}${opts.partial ? `, ${r.counts.pending} pending` : ""}`,
   );
   lines.push(`- Logs: ${r.logCounts.error} error(s), ${r.logCounts.warn} warning(s)`);
+  const paused = "paused" in r ? r.paused : null;
+  if (paused) {
+    lines.push("", "## Paused", "", `\`${paused.stepId}\` waits for the person at Studio${paused.actor ? ` (${paused.actor.name})` : ""} (${formatDuration(paused.elapsedMs)} of ${formatDuration(paused.timeoutMs)}):`, "", `> ${paused.message.replace(/\n/g, "\n> ")}`);
+    if (paused.until) lines.push("", `Continues by itself on: ${paused.until}`);
+  }
   if (r.errors.length) {
     lines.push("", "## Errors", "");
     for (const e of r.errors) lines.push(`- \`${e.path}\`${e.line ? ` (line ${e.line})` : ""}: ${e.message}`);

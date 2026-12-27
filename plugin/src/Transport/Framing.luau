@@ -18,15 +18,17 @@ Framing.MAX_TRANSFERS = 16
 Framing.MAX_TRANSFER_BYTES = 256 * 1024 * 1024
 
 --- Wire strings for one logical message (already JSON text). A single element when small.
-function Framing.frame(text: string, transferId: string): { string }
-	if #text <= Framing.INLINE_LIMIT then
+--- Transports with tighter limits pass their own.
+function Framing.frame(text: string, transferId: string, inlineLimit: number?, chunkBytes: number?): { string }
+	if #text <= (inlineLimit or Framing.INLINE_LIMIT) then
 		return { text }
 	end
+	local chunk = chunkBytes or Framing.CHUNK_BYTES
 	local h = sha1(text)
-	local count = math.ceil(#text / Framing.CHUNK_BYTES)
+	local count = math.ceil(#text / chunk)
 	local out = {}
 	for i = 0, count - 1 do
-		local piece = string.sub(text, i * Framing.CHUNK_BYTES + 1, (i + 1) * Framing.CHUNK_BYTES)
+		local piece = string.sub(text, i * chunk + 1, (i + 1) * chunk)
 		out[i + 1] = Json.encode(
 			Json.ordered(
 				{ "t", "x", "i", "n", "h", "d" },

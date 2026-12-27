@@ -24,37 +24,14 @@ export interface PluginChannelsLike extends ChannelApi {
 export interface ChannelSdk {
   listInstances(): Promise<Array<{ pid: number }>>;
   connect(pid: number, credential?: string): Promise<PluginChannelsLike>;
+  /** Run `native_windows` requests (list or arrange Studio's own panels); absent when the bridge has none. */
+  windows?(pid: number, requests: Array<Record<string, unknown>>): Promise<Array<Record<string, unknown>>>;
+  /** Give up any process the SDK keeps; it starts again on the next call. */
+  dispose?(): void;
 }
 
 export const ENDPOINT_NAME = "stagehand";
 export const NATIVE_WIRE_VERSION = 1;
-
-/** Locate the channel SDK: the installed package, `RML_BRIDGE_SDK`, or the sibling roblox-assistant checkout. */
-export async function loadChannelSdk(): Promise<{ sdk: ChannelSdk | null; error: string | null }> {
-  const attempts: Array<() => Promise<unknown>> = [
-    () => import("rml-assistant-bridge/plugin-channels" as string),
-  ];
-  const explicit = process.env.RML_BRIDGE_SDK;
-  const sibling = new URL("../../../../../../roblox-assistant/assistant_bridge/dist/src/plugin-channels.js", import.meta.url).href;
-  for (const target of [explicit ? new URL(`file:///${explicit.replace(/\\/g, "/")}`).href : null, sibling]) {
-    if (target) attempts.push(() => import(target));
-  }
-  let last = "";
-  for (const a of attempts) {
-    try {
-      const mod = (await a()) as { listInstances?: ChannelSdk["listInstances"]; PluginChannels?: { connect: ChannelSdk["connect"] } };
-      if (mod.listInstances && mod.PluginChannels) {
-        return { sdk: { listInstances: mod.listInstances, connect: (pid, cred) => mod.PluginChannels!.connect(pid, cred) }, error: null };
-      }
-    } catch (e) {
-      last = (e as Error).message;
-    }
-  }
-  return {
-    sdk: null,
-    error: `rml-assistant-bridge/plugin-channels is not available (${last}); build ../roblox-assistant/assistant_bridge or set RML_BRIDGE_SDK to its dist/src/plugin-channels.js`,
-  };
-}
 
 type TargetState = "connecting" | "no-endpoint" | "linked" | "lost" | "failed";
 
@@ -73,6 +50,7 @@ interface Target {
   lastError: string | null;
   lostAt: number | null;
   graceTimer: NodeJS.Timeout | null;
+  linkedAt: number;
   retryAt: number;
   backoffMs: number;
   offChanged: (() => void) | null;
@@ -98,6 +76,8 @@ export interface NativeStatus {
   available: boolean;
   error: string | null;
   targets: NativeStatusTarget[];
+  /** Studios whose pipe did not accept this daemon. */
+  refused: Array<{ pid: number; reason: string }>;
 }
 
 export interface NativeBridgeOptions {
@@ -118,8 +98,14 @@ export class NativeBridge {
   readonly route: string;
   private readonly targets = new Map<number, Target>();
   private readonly cooldown = new Map<number, number>();
+  /** Studios that refused the connection, and why (shown by stagehand_status). */
+  private readonly refusals = new Map<number, string>();
+  /** Only this Studio is connected while set: each accepts few connections, and other agents need them too. */
+  private focused: number | null = null;
   private timer: NodeJS.Timeout | null = null;
-  private ticking = false;
+  private listing: Promise<void> | null = null;
+  /** Work in progress per Studio, so one that hangs holds up no other. */
+  private readonly pending = new Map<number, Promise<void>>();
   private stopped = false;
   private readonly pollMs: number;
   private readonly graceMs: number;
@@ -154,7 +140,9 @@ export class NativeBridge {
     this.unsub();
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
-    for (const t of [...this.targets.values()]) await this.dropTarget(t, "daemon shutting down");
+    await this.listing;
+    await Promise.all([...this.targets.values()].map((t) => this.dropTarget(t, "the daemon released its Studio connections")));
+    this.opts.sdk?.dispose?.();
   }
 
   status(): NativeStatus {
@@ -175,6 +163,7 @@ export class NativeBridge {
         lastError: t.lastError,
         // the resume credential is deliberately never reported
       })),
+      refused: [...this.refusals].map(([pid, reason]) => ({ pid, reason })),
     };
   }
 
@@ -182,6 +171,24 @@ export class NativeBridge {
   hasLink(): boolean {
     for (const t of this.targets.values()) if (t.state === "linked" && t.link && !t.link.isClosed) return true;
     return false;
+  }
+
+  /** Is an Edit plugin that linked less than `ms` ago still to attach its node? */
+  attaching(ms: number): boolean {
+    const since = Date.now() - ms;
+    for (const t of this.targets.values()) if (t.state === "linked" && t.nodes.size === 0 && t.linkedAt > since) return true;
+    return false;
+  }
+
+  /** The Studio process that hosts a node, when it came in over this bridge. */
+  pidOf(nodeId: string): number | null {
+    for (const t of this.targets.values()) if (t.nodes.has(nodeId)) return t.pid;
+    return null;
+  }
+
+  /** Keep only the connection to this Studio (null: look at all of them again). */
+  focus(pid: number | null): void {
+    this.focused = pid;
   }
 
   /** Tell every linked Edit plugin a session is expected (attach mode: something else launches the test). */
@@ -193,35 +200,45 @@ export class NativeBridge {
 
   // ---- discovery ------------------------------------------------------------
 
+  /** One discovery round. Resolves when every Studio was dealt with; a hung one can take long. */
   async tick(): Promise<void> {
+    this.listing ??= this.discoverAll().finally(() => {
+      this.listing = null;
+    });
+    await this.listing;
+    await Promise.all(this.pending.values());
+  }
+
+  /** List the Studios and start what each of them needs. */
+  private async discoverAll(): Promise<void> {
     const sdk = this.opts.sdk;
-    if (!sdk || this.ticking || this.stopped) return;
-    this.ticking = true;
+    if (!sdk || this.stopped) return;
+    let pids: number[];
     try {
-      let pids: number[] = [];
-      try {
-        pids = (await sdk.listInstances()).map((i) => i.pid);
-      } catch (e) {
-        this.log(`cannot list Studio instances: ${(e as Error).message}`);
-      }
-      for (const t of [...this.targets.values()]) {
-        if (!pids.includes(t.pid)) await this.dropTarget(t, "Studio process exited");
-      }
-      const now = Date.now();
-      await Promise.all(
-        pids.map(async (pid) => {
-          const t = this.targets.get(pid);
-          if (!t) {
-            if ((this.cooldown.get(pid) ?? 0) > now) return;
-            return this.connect(pid);
-          }
-          if (t.busy || t.retryAt > now) return;
-          if (t.state === "lost") return this.reconnect(t);
-          if (t.state === "no-endpoint" || t.state === "linked") return this.refresh(t);
-        }),
-      );
-    } finally {
-      this.ticking = false;
+      pids = (await sdk.listInstances()).map((i) => i.pid);
+    } catch (e) {
+      // Not knowing which Studios run is no evidence that they closed: keep the targets and ask again.
+      this.log(`cannot list Studio instances: ${(e as Error).message}`);
+      return;
+    }
+    if (this.stopped) return;
+    for (const pid of this.refusals.keys()) if (!pids.includes(pid)) this.refusals.delete(pid);
+    if (this.focused !== null && !pids.includes(this.focused)) this.focused = null;
+    for (const t of [...this.targets.values()]) {
+      if (!pids.includes(t.pid)) await this.dropTarget(t, "Studio process exited");
+      else if (this.focused !== null && t.pid !== this.focused) await this.dropTarget(t, "another Studio is in use");
+    }
+    if (this.focused !== null) pids = [this.focused];
+    const now = Date.now();
+    for (const pid of pids) {
+      if (this.pending.has(pid)) continue;
+      const t = this.targets.get(pid);
+      let work: Promise<void> | null = null;
+      if (!t) work = (this.cooldown.get(pid) ?? 0) > now ? null : this.connect(pid);
+      else if (t.busy || t.retryAt > now) continue;
+      else if (t.state === "lost") work = this.reconnect(t);
+      else if (t.state === "no-endpoint" || t.state === "linked") work = this.refresh(t);
+      if (work) this.pending.set(pid, work.finally(() => this.pending.delete(pid)));
     }
   }
 
@@ -241,6 +258,7 @@ export class NativeBridge {
       lastError: null,
       lostAt: null,
       graceTimer: null,
+      linkedAt: 0,
       retryAt: 0,
       backoffMs: 500,
       offChanged: null,
@@ -259,9 +277,12 @@ export class NativeBridge {
     } catch (e) {
       // Not an Edit pipe, an older bridge, or Studio still starting: look again later.
       this.cooldown.set(pid, Date.now() + 15_000);
+      this.refusals.set(pid, (e as Error).message);
       this.log(`pid ${pid}: no native channel (${(e as Error).message})`);
       return;
     }
+    if (this.stopped) return api.disconnect();
+    this.refusals.delete(pid);
     const t = this.newTarget(pid);
     t.busy = true;
     try {
@@ -270,6 +291,7 @@ export class NativeBridge {
       await this.discoverAndLink(t);
     } catch (e) {
       t.lastError = (e as Error).message;
+      if (t.state === "connecting") t.state = "no-endpoint"; // later rounds look again
     } finally {
       t.busy = false;
     }
@@ -315,6 +337,7 @@ export class NativeBridge {
     const key = `${ENDPOINT_NAME}-${this.route}${t.keySeq ? `-${t.keySeq}` : ""}`;
     t.keySeq++;
     const handle = await api.open(ep.endpoint, key);
+    if (this.targets.get(t.pid) !== t) return void api.close(handle).catch(() => {}); // dropped meanwhile
     t.key = key;
     t.endpoint = ep;
     t.link = new Link({
@@ -326,6 +349,7 @@ export class NativeBridge {
       onFatal: (reason) => void this.teardownLink(t, `channel failed: ${reason}`),
     });
     t.state = "linked";
+    t.linkedAt = Date.now();
     t.lastError = null;
     this.log(`pid ${t.pid}: linked to the Stagehand Edit plugin (endpoint ${ep.endpoint}, handle ${handle})`);
     t.link.enqueue({ t: "hello", v: NATIVE_WIRE_VERSION, route: this.route, version: this.opts.version }, 0);
@@ -399,7 +423,8 @@ export class NativeBridge {
     t.edit = null;
     if (link) {
       this.log(`pid ${t.pid}: link closed (${reason})`);
-      await link.close();
+      // A Studio that hangs does not answer the close; the pipe is dropped after it anyway.
+      await Promise.race([link.close(), new Promise((r) => setTimeout(r, 1_000).unref())]);
     }
   }
 

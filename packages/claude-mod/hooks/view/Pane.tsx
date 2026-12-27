@@ -13,6 +13,8 @@ import type { Els } from './Band'
 
 export type PaneHandlers = {
   onCancel: () => void
+  /** Answer the pause the run waits in. */
+  onContinue: () => void
   onCopyReport: () => void
 }
 
@@ -62,7 +64,7 @@ export function renderPane(els: Els, ctx: PaneCtx, on: PaneHandlers): RenderElem
 
   // Rows everything but the step list takes, so the list gets the rest (never fewer than 8 or the whole list).
   const fixedRows =
-    3 + (live.launchMessage ? 1 : 0) + (live.error ? 1 : 0) + (live.failure ? 2 + (live.failure.hint ? 1 : 0) : 0) + (logs.length > 0 ? logs.length + 2 : 0) + 2 + (recent.length > 0 ? recent.length + 2 : 0)
+    3 + (live.launchMessage ? 1 : 0) + (live.error ? 1 : 0) + (live.paused ? 3 : 0) + (live.failure ? 2 + (live.failure.hint ? 1 : 0) : 0) + (logs.length > 0 ? logs.length + 2 : 0) + 2 + (recent.length > 0 ? recent.length + 2 : 0)
   const stepRoom = Math.max(Math.min(live.steps.length + 2, 8), ctx.rows - fixedRows)
   const window = windowSteps(live.steps, stepRoom)
 
@@ -70,8 +72,8 @@ export function renderPane(els: Els, ctx: PaneCtx, on: PaneHandlers): RenderElem
     <Box flexDirection="column" paddingX={1}>
       <Box flexDirection="row" gap={1}>
         <Box flexShrink={0}>
-          <Text color={color} weight="semibold" inverse>
-            {' '}{RUN_GLYPH[live.status]} {RUN_WORD[live.status]}{' '}
+          <Text color={live.paused ? 'warning' : color} weight="semibold" inverse>
+            {' '}{live.paused ? '‖ YOUR TURN' : `${RUN_GLYPH[live.status]} ${RUN_WORD[live.status]}`}{' '}
           </Text>
         </Box>
         <Box flexShrink={1} overflow="hidden">
@@ -112,6 +114,17 @@ export function renderPane(els: Els, ctx: PaneCtx, on: PaneHandlers): RenderElem
         </Text>
       )}
       {live.error && <Text color="warning">{live.error}</Text>}
+      {live.paused && (
+        <Box flexDirection="column" marginTop={1}>
+          <Text wrap="wrap">
+            {live.paused.tag && <Text color="warning">In the window of {live.paused.tag}: </Text>}
+            {live.paused.message}
+          </Text>
+          <Text dimColor wrap="truncate-end">
+            {`press Continue in Studio or here${live.paused.until ? `; goes on by itself on ${live.paused.until}` : ''} · ${fmtSeconds(live.paused.leftMs)} left`}
+          </Text>
+        </Box>
+      )}
       <Text> </Text>
 
       {window.before > 0 && <Text dimColor>{`  ${window.before} earlier…`}</Text>}
@@ -152,6 +165,13 @@ export function renderPane(els: Els, ctx: PaneCtx, on: PaneHandlers): RenderElem
       )}
 
       <Box flexDirection="row" gap={2} marginTop={1}>
+        {live.paused && (
+          <Box flexShrink={0}>
+            <els.Button key="continue" variant="primary" hotkey="g" onPress={on.onContinue}>
+              Continue
+            </els.Button>
+          </Box>
+        )}
         {!done && live.runId !== 'pending' && (
           <Box flexShrink={0}>
             <els.Button key="cancel" variant={ctx.confirmCancel ? 'primary' : 'secondary'} hotkey="c" onPress={on.onCancel}>

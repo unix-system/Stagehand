@@ -5,6 +5,7 @@ import YAML from "yaml";
 import { z } from "zod";
 import type { NodeInfo } from "../broker/nodes.js";
 import { StagehandError } from "../broker/protocol.js";
+import { placeNameOf } from "../broker/studiomcp/bridge.js";
 import type { Daemon } from "../daemon.js";
 import { normalizeSession } from "../engine/compile.js";
 import { describePlan } from "../engine/plan.js";
@@ -37,10 +38,32 @@ function extraOf(e: unknown): ToolExtra {
 export const DEFAULT_WAIT_MS = 90_000;
 /** Cap on tail_run's long-poll. */
 export const MAX_TAIL_WAIT_MS = 60_000;
+/** The same with `until: "finished"`, which has to outlast a person at Studio. */
+export const MAX_FINISH_WAIT_MS = 30 * 60_000;
+const DEFAULT_FINISH_WAIT_MS = 10 * 60_000;
 
 const waitArg = z
   .union([z.boolean(), duration])
   .describe('How long to wait for the run: true/omitted = 90s, false = return the runId at once, or a duration ("3m"). Past the cap the partial report is returned and the run keeps going (follow it with tail_run / get_run).');
+
+const placeArg = z
+  .string()
+  .describe('Studio to use when several are open: a placeId or part of the place name. Later calls stay with it. An error lists the open Studios when none matches.');
+
+const pausesArg = z.enum(["wait", "skip"]);
+
+/** How long cancel_run and stop_session wait for a cancelled run to finish its teardown. */
+const CANCEL_WAIT_MS = 10_000;
+
+/** The promise's value, or null when `ms` pass first. */
+async function within<T>(p: Promise<T>, ms: number): Promise<T | null> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([p, new Promise<null>((r) => (timer = setTimeout(() => r(null), ms)))]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function waitCapMs(wait: boolean | string | number | undefined): number {
   if (wait === false) return 0;
@@ -60,26 +83,35 @@ function runToolResult(result: RunResult, note?: string): CallToolResult {
 function partialToolResult(run: Run, note?: string): CallToolResult {
   const p = run.partialResult();
   const md = renderMarkdown(p, { partial: true });
-  const hint = `still running after the wait cap: follow it with tail_run (afterSeq ${run.summary().lastSeq}, waitMs "60s" long-polls until the next event) or get_run on the runId below; cancel_run stops it.`;
+  const hint = p.paused
+    ? `the run is paused until the person at Studio presses Continue in the Stagehand panel or the banner in the game view${p.paused.until ? " (or its condition comes true)" : ""}. Tell the user what to do there, then call tail_run with until: "finished". If they answer here in the chat instead, pass it on with resume_run.`
+    : `still running after the wait cap: follow it with tail_run (afterSeq ${run.summary().lastSeq}, waitMs "60s" long-polls until the next event) or get_run on the runId below; cancel_run stops it.`;
   return { isError: false, content: [{ type: "text", text: `${md}${note ? `\n${note}` : ""}\n${hint}\nrunId: ${run.id}\nreport: ${run.dir}` }] };
 }
 
+/** Resolves when the run starts waiting in a pause (at once when it already is). */
+function whenPaused(run: Run): { paused: Promise<null>; off: () => void } {
+  let off = () => {};
+  const paused = new Promise<null>((resolve) => {
+    if (run.paused()) resolve(null);
+    off = run.on((ev) => void (ev.type === "run.paused" && resolve(null)));
+  });
+  return { paused, off };
+}
+
 /**
- * Wait for a run up to `capMs`, streaming progress. Resolves with the final result, or null when the cap
- * passed first (the run keeps going; the client's abort still cancels it while we were waiting).
+ * Wait for a run up to `capMs`, streaming progress. Resolves with the final result, or null when the cap passed
+ * or the run paused for the user first (it keeps going; the client's abort still cancels it while we were waiting).
  */
 async function awaitRun(run: Run, sink: ProgressSink, extra: ToolExtra, capMs: number): Promise<RunResult | null> {
   const stop = sink.follow(run);
   const onAbort = () => run.cancel();
   extra.signal.addEventListener("abort", onAbort, { once: true });
-  let timer: NodeJS.Timeout | null = null;
+  const pause = whenPaused(run);
   try {
-    const capped = new Promise<null>((r) => {
-      timer = setTimeout(() => r(null), capMs);
-    });
-    return await Promise.race([run.done, capped]);
+    return await within(Promise.race([run.done, pause.paused]), capMs);
   } finally {
-    if (timer) clearTimeout(timer);
+    pause.off();
     stop();
     extra.signal.removeEventListener("abort", onAbort);
   }
@@ -108,18 +140,25 @@ function waitForRunEvent(run: Run, ms: number): Promise<void> {
   });
 }
 
+/** Why no Studio is attached, or which one is used when there are several. */
 function nodeHint(d: Daemon): string | undefined {
-  if (d.brokerError) return d.brokerError;
   const edits = d.registry.edits();
-  if (edits.length === 0 && d.transport === "native") {
-    return d.nativeError
-      ? `Native transport unavailable: ${d.nativeError}`
-      : "No Roblox Studio edit node is attached over the native channel. Open the place in a Studio with the roblox-assistant bridge installed and the Stagehand plugin enabled (see transport.native for per-process state).";
+  if (edits.length === 0) {
+    const native = d.nativeStatus();
+    const why = [
+      d.nativeError ? `Native transport unavailable: ${d.nativeError}.` : null,
+      ...(native?.targets ?? []).filter((t) => t.state === "no-endpoint").map((t) => `Studio process ${t.pid} has the roblox-assistant bridge but no running Stagehand plugin.`),
+      ...(native?.refused ?? []).map((r) => `Studio process ${r.pid} refused a native connection: ${r.reason}.`),
+      d.brokerError ? `HTTP broker not listening: ${d.brokerError}.` : null,
+      ...(d.headless?.others() ?? []).map((s) => `A headless Studio has "${placeNameOf(s)}" open; pass place: "${placeNameOf(s)}" to use it.`),
+    ].filter((x) => x !== null);
+    return ["No Roblox Studio is attached. Open the place in Studio with the Stagehand plugin installed and enabled, then try again.", ...why].join(" ");
   }
-  if (edits.length === 0) return "No Roblox Studio edit node is attached. Open the place in Studio with the Stagehand plugin installed and enabled (the plugin scans ports 45491-45500; set Stagehand.Port if the daemon runs elsewhere).";
+  const wanted = d.registry.getPreferredPlace();
+  if (wanted && !d.registry.preferredAttached()) return `No attached Studio matches the chosen place "${wanted}". Open it, or pass place: "<placeId or part of the name>" to use one of the attached Studios.`;
   if (edits.length > 1) {
     const chosen = edits.find((e) => e.selected);
-    return `${edits.length} Studios are attached; driving "${chosen?.placeName ?? "?"}" (${chosen?.placeId ?? "?"})${d.place ? ` as selected by --place ${d.place}` : " (most recent; start the daemon with --place <id|name> to pin one)"}.`;
+    return `${edits.length} Studios are attached; using "${chosen?.placeName ?? "?"}" (${chosen?.placeId ?? "?"}). Pass place: "<placeId or part of the name>" to a run, session or inspect call to use another.`;
   }
   return undefined;
 }
@@ -131,11 +170,12 @@ export function registerTools(server: McpServer, d: Daemon): void {
     {
       title: "Stagehand status",
       description:
-        "Show daemon health: broker port, attached Studio nodes (edit/server/client with sessionId and playerIndex), the current test session, the active run and catalog state. Call this first to check that Roblox Studio with the Stagehand plugin is connected.",
+        "Connect to Roblox Studio if needed and show the state: attached Studios and their transport, nodes (edit/server/client with sessionId and playerIndex), the current test session, the active run and catalog state. Call this first to check that Studio with the Stagehand plugin is connected. The first call can take a few seconds.",
       inputSchema: {},
       annotations: { readOnlyHint: true },
     },
     async () => {
+      await d.ensureStudio(true);
       const cur = d.sessions.current();
       const live = d.catalog.entries().filter((e) => e.name.startsWith("game.")).map((e) => e.name);
       const launcher = await d.sessions.launcherStatus();
@@ -146,15 +186,16 @@ export function registerTools(server: McpServer, d: Daemon): void {
       if (studioTest && ours && !tracked) hint ??= `Studio is still running our ${studioTest.mode} session ${studioTest.sessionId} that this daemon lost track of; stop_session ends it (or Stop in Studio).`;
       else if (studioTest && !ours) hint ??= `Studio is running test session ${studioTest.sessionId} for the daemon on ${studioTest.route ? `route ${studioTest.route}` : `port ${studioTest.port}`}; this daemon cannot launch until it ends.`;
       return json({
-        broker: { port: d.broker.port, listening: !d.brokerError && d.transport !== "native", error: d.brokerError },
-        transport: { mode: d.transport, route: d.route, native: d.nativeStatus(), nativeError: d.nativeError },
+        broker: { port: d.broker.listening ? d.broker.port : null, listening: d.broker.listening, error: d.brokerError },
+        transport: { mode: d.transport, route: d.route, native: d.nativeStatus(), nativeError: d.nativeError, nativeVia: d.nativeVia ?? null, headless: d.headless?.status() ?? null },
         root: d.root,
-        place: d.place,
-        studios: d.registry.edits().map((e) => ({ nodeId: e.nodeId, placeId: e.placeId, placeName: e.placeName, selected: e.selected })),
+        place: d.registry.getPreferredPlace(),
+        studios: d.registry.edits().map((e) => ({ nodeId: e.nodeId, placeId: e.placeId, placeName: e.placeName, transport: e.transport, selected: e.selected })),
         nodes: d.broker.health().nodes,
         session: cur
           ? { sessionId: cur.sessionId, mode: cur.mode, players: cur.players, state: cur.state, sessionPlayers: cur.sessionPlayers }
           : null,
+        lastSession: d.sessions.list().filter((s) => s.state === "ended").pop() ?? null,
         /** What Studio's Launcher is running right now (any daemon), and whether it is ours / tracked. */
         studioTest: studioTest ? { ...studioTest, ours, tracked } : null,
         activeRun: d.runs.active()?.summary() ?? null,
@@ -214,6 +255,7 @@ export function registerTools(server: McpServer, d: Daemon): void {
         limit: z.number().int().min(1).max(2000).optional().describe("Max nodes (default 200)"),
         on: z.enum(["edit", "server", "client"]).optional().describe("Which DataModel to inspect"),
         as: z.string().optional().describe("Client to use with on: client (p1..p8; default p1)"),
+        place: placeArg.optional(),
       },
       annotations: { readOnlyHint: true },
     },
@@ -221,6 +263,7 @@ export function registerTools(server: McpServer, d: Daemon): void {
       const given = [a.path, a.tag, a.className].filter((x) => x !== undefined).length;
       if (given > 1) return fail(new StagehandError("BAD_PARAMS", "give exactly one of path, tag, className"));
       try {
+        await d.useStudio(a.place);
         const node = pickNode(d, a.on, a.as);
         const params: Record<string, unknown> = { depth: a.depth ?? 1, limit: a.limit ?? 200 };
         if (a.tag !== undefined) params.tag = a.tag;
@@ -275,7 +318,7 @@ export function registerTools(server: McpServer, d: Daemon): void {
     {
       title: "Run ad-hoc steps",
       description:
-        'Run unsaved steps in Studio right away (launches or reuses a test session) and return a pass/fail report with expected/actual for failures. steps is a YAML/JSON list of steps (or a whole playtest document; the other arguments are merged over it), e.g. "- { do: player.setTeam, as: p1, team: Blue }\\n- { expect: player.onTeam, as: p1, team: Blue }". Set session.players (0 = Run mode, 1 = Play, 2-8 = multiplayer); with no mode/players the live session is reused as it is. Streams step progress when the client sends a progressToken; waits up to 90s by default, then returns the partial report.',
+        'Run unsaved steps in Studio right away (launches or reuses a test session) and return a pass/fail report with expected/actual for failures. steps is a YAML/JSON list of steps (or a whole playtest document; the other arguments are merged over it), e.g. "- { do: player.setTeam, as: p1, team: Blue }\\n- { expect: player.onTeam, as: p1, team: Blue }". Set session.players (0 = Run mode, 1 = Play, 2-8 = multiplayer); with no mode/players the live session is used as it is. Steps given as a list never respawn players of a reused session unless session.reset says so. Streams step progress when the client sends a progressToken; waits up to 90s by default, then returns the partial report. A pause step makes the call return early with what the user has to do.',
       inputSchema: {
         steps: z.union([z.string(), z.array(z.record(z.string(), z.unknown()))]).describe("Steps as YAML/JSON text or array"),
         session: sessionSchema.optional(),
@@ -287,12 +330,15 @@ export function registerTools(server: McpServer, d: Daemon): void {
         failOnError: z.boolean().optional().describe("Fail the active step on any error-level Output (default true)"),
         ignoreErrors: z.array(z.string().min(1)).optional().describe("Lua patterns of known error logs that neither fail steps nor count in log.noErrors"),
         name: z.string().optional().describe("Run name for the report (default adhoc)"),
+        place: placeArg.optional(),
         wait: waitArg.optional(),
+        pauses: pausesArg.optional().describe("skip: do not stop at pause steps (default wait)"),
       },
     },
     async (a, extraRaw) => {
       const extra = extraOf(extraRaw);
       try {
+        await d.useStudio(a.place);
         let steps: unknown = a.steps;
         let doc: Record<string, unknown> | null = null;
         if (typeof steps === "string") {
@@ -315,11 +361,12 @@ export function registerTools(server: McpServer, d: Daemon): void {
         let note: string | undefined;
         const sess = spec.session as Record<string, unknown> | undefined;
         const live = d.sessions.current();
-        if (sess?.mode === undefined && sess?.players === undefined && live?.state === "ready") {
+        // A session still launching (start_session, attach mode) counts too: the run waits for it.
+        if (sess?.mode === undefined && sess?.players === undefined && live && live.state !== "ending" && live.state !== "ended") {
           spec.session = { ...(sess ?? {}), mode: live.mode, players: live.players, reuse: true, reset: sess?.reset ?? "none" };
           note = `session: inherited from the live ${live.mode} session (${live.players} player(s), reset: ${String(sess?.reset ?? "none")}); pass session.players to choose another`;
-        }
-        const run = d.runs.start({ input: spec, fallbackName: a.name ?? "adhoc", sharedFragments: await d.tests.fragmentMap() });
+        } else if (!doc && sess && sess.reset === undefined) spec.session = { ...sess, reset: "none" };
+        const run = d.runs.start({ input: spec, fallbackName: a.name ?? "adhoc", sharedFragments: await d.tests.fragmentMap(), skipPauses: a.pauses === "skip" });
         return await runOrPartial(run, new ProgressSink(server, extra), extra, a.wait, note);
       } catch (e) {
         return fail(e);
@@ -338,6 +385,8 @@ export function registerTools(server: McpServer, d: Daemon): void {
         wait: waitArg.optional(),
         timeout: duration.optional().describe("Override the test's whole-run timeout"),
         vars: z.record(z.string(), z.unknown()).optional().describe("Override/add vars"),
+        place: placeArg.optional(),
+        pauses: pausesArg.optional().describe("skip: do not stop at pause steps (default wait)"),
       },
     },
     async (a, extraRaw) => {
@@ -345,6 +394,7 @@ export function registerTools(server: McpServer, d: Daemon): void {
       try {
         const t = await d.tests.get(a.name);
         if (!t) return fail(new StagehandError("BAD_PARAMS", `no saved test "${a.name}" (see list_tests)`));
+        await d.useStudio(a.place);
         const run = d.runs.start({
           input: t.text,
           fallbackName: a.name,
@@ -352,6 +402,7 @@ export function registerTools(server: McpServer, d: Daemon): void {
           extraVars: a.vars,
           timeoutMs: a.timeout !== undefined ? parseDuration(a.timeout) : undefined,
           sharedFragments: await d.tests.fragmentMap(),
+          skipPauses: a.pauses === "skip",
         });
         return await runOrPartial(run, new ProgressSink(server, extra), extra, a.wait);
       } catch (e) {
@@ -371,6 +422,8 @@ export function registerTools(server: McpServer, d: Daemon): void {
         names: z.array(z.string()).optional().describe("Run these tests (in order)"),
         stopOnFailure: z.boolean().optional().describe("Stop after the first failing test (default false)"),
         timeout: duration.optional().describe("How long this call may block (default 90s)"),
+        place: placeArg.optional(),
+        pauses: pausesArg.optional().describe("wait: stop at pause steps for the user (default skip)"),
       },
     },
     async (a, extraRaw) => {
@@ -381,6 +434,7 @@ export function registerTools(server: McpServer, d: Daemon): void {
         if (a.names?.length) selected = a.names.map((n) => all.find((t) => t.name === n) ?? { name: n, file: "", description: null, tags: [], parseError: "not found" });
         if (a.tag) selected = selected.filter((t) => t.tags.includes(a.tag!));
         if (!selected.length) return fail(new StagehandError("BAD_PARAMS", "no tests matched"));
+        await d.useStudio(a.place);
         const deadline = Date.now() + (a.timeout !== undefined ? parseDuration(a.timeout) : DEFAULT_WAIT_MS);
         const sharedFragments = await d.tests.fragmentMap();
         const sink = new ProgressSink(server, extra);
@@ -397,7 +451,7 @@ export function registerTools(server: McpServer, d: Daemon): void {
             rows.push({ name: t.name, status: "error", reason: "test not found" });
             continue;
           }
-          const run = d.runs.start({ input: st.text, fallbackName: t.name, expectName: t.name, sharedFragments });
+          const run = d.runs.start({ input: st.text, fallbackName: t.name, expectName: t.name, sharedFragments, skipPauses: a.pauses !== "wait" });
           const stop = sink.follow(run, { base: i, total: selected.length, prefix: `[${t.name}]` });
           const abort = () => run.cancel();
           extra.signal.addEventListener("abort", abort, { once: true });
@@ -417,7 +471,7 @@ export function registerTools(server: McpServer, d: Daemon): void {
         const finished = rows.filter((r) => r.status !== "running").length;
         const lines = [`Suite: ${passed}/${finished} passed${rows.length < selected.length ? ` (${selected.length - rows.length} not run)` : ""}`, "", "| Test | Status | Run | Failure |", "|---|---|---|---|"];
         for (const r of rows) lines.push(`| ${String(r.name)} | ${String(r.status).toUpperCase()} | ${String(r.runId ?? "")} | ${String(r.failure ?? r.reason ?? "")} |`);
-        if (inFlight) lines.push("", `Wait cap reached: ${inFlight.name} is still running (follow its run ${inFlight.id} with tail_run waitMs "60s"); the remaining tests were not started. Re-run the suite with names: [...] for them.`);
+        if (inFlight) lines.push("", `${inFlight.paused() ? "Paused for the user" : "Wait cap reached"}: ${inFlight.name} is still running (follow its run ${inFlight.id} with tail_run waitMs "60s"); the remaining tests were not started. Re-run the suite with names: [...] for them.`);
         return { isError: false, content: [{ type: "text", text: lines.join("\n") }] };
       } catch (e) {
         return fail(e);
@@ -460,10 +514,11 @@ export function registerTools(server: McpServer, d: Daemon): void {
         afterSeq: z.number().int().min(0).optional().describe("Only events with seq > afterSeq (default 0)"),
         limit: z.number().int().min(1).max(1000).optional().describe("Max events (default 200)"),
         waitMs: duration.optional().describe('Long-poll: wait up to this long for new events (e.g. "30s"; max 60s). Default 0 = return at once.'),
+        until: z.enum(["event", "finished"]).optional().describe('What waitMs waits for: event (default) = the next event; finished = the end of the run, or its next pause. finished also waits through a pause the run is in now; waitMs is then 10m by default and at most 30m.'),
       },
       annotations: { readOnlyHint: true },
     },
-    async (a) => {
+    async (a, extraRaw) => {
       const after = a.afterSeq ?? 0;
       const limit = a.limit ?? 200;
       const live = d.runs.get(a.runId);
@@ -471,8 +526,17 @@ export function registerTools(server: McpServer, d: Daemon): void {
       let status: string;
       let runId = a.runId;
       if (live) {
-        const waitMs = a.waitMs !== undefined ? Math.min(MAX_TAIL_WAIT_MS, Math.max(0, parseDuration(a.waitMs))) : 0;
-        if (waitMs > 0 && !live.result && !live.events.some((e) => e.seq > after)) await waitForRunEvent(live, waitMs);
+        const given = a.waitMs !== undefined ? Math.max(0, parseDuration(a.waitMs)) : null;
+        const waitMs = Math.min(MAX_TAIL_WAIT_MS, given ?? 0);
+        if (a.until === "finished") {
+          const sink = new ProgressSink(server, extraOf(extraRaw));
+          const stop = sink.follow(live);
+          let off = () => {};
+          const paused = new Promise<null>((r) => (off = live.on((ev) => void (ev.type === "run.paused" && r(null)))));
+          await within(Promise.race([live.done, paused]), Math.min(MAX_FINISH_WAIT_MS, given ?? DEFAULT_FINISH_WAIT_MS));
+          off();
+          stop();
+        } else if (waitMs > 0 && !live.result && !live.events.some((e) => e.seq > after)) await waitForRunEvent(live, waitMs);
         events = live.events as Array<Record<string, unknown>>;
         status = live.status;
         runId = live.id;
@@ -486,7 +550,29 @@ export function registerTools(server: McpServer, d: Daemon): void {
       const page = events.filter((e) => Number(e.seq) > after).slice(0, limit);
       const lastSeq = page.length ? Number(page[page.length - 1]!.seq) : after;
       const done = !["queued", "running"].includes(status);
-      return json({ runId, status, done, lastSeq, more: events.some((e) => Number(e.seq) > lastSeq), events: page });
+      const paused = live?.paused() ?? null;
+      return json({ runId, status, done, ...(paused ? { paused } : {}), lastSeq, more: events.some((e) => Number(e.seq) > lastSeq), events: page });
+    },
+  );
+
+  server.registerTool(
+    "resume_run",
+    {
+      title: "Answer a paused run",
+      description:
+        "Answer a run that waits in a pause step, on the user's behalf: use it when the user tells you in the chat how it went instead of pressing the buttons in Studio. Do not continue a pause the user has not answered.",
+      inputSchema: {
+        runId: z.string().optional().describe("Run id (default: active run)"),
+        action: z.enum(["continue", "problem", "stop"]).optional().describe("continue (default), problem = fail the pause step with the note, stop = cancel the run"),
+        note: z.string().optional().describe("What the user said"),
+      },
+    },
+    async (a) => {
+      const run = a.runId ? d.runs.get(a.runId) : d.runs.active();
+      if (!run) return fail(new StagehandError("BAD_PARAMS", a.runId ? `no live run "${a.runId}"` : "no active run"));
+      const was = run.paused();
+      if (!was || !run.resume(a.action ?? "continue", a.note, "agent")) return fail(new StagehandError("BAD_PARAMS", `run ${run.id} is not paused (status ${run.status})`));
+      return json({ ...run.summary(), answered: was.stepId, hint: 'follow the run with tail_run until: "finished"' });
     },
   );
 
@@ -494,14 +580,15 @@ export function registerTools(server: McpServer, d: Daemon): void {
     "cancel_run",
     {
       title: "Cancel a run",
-      description: "Cancel a queued or running run (default: the active run). In-flight steps are cancelled on the nodes, then teardown runs.",
+      description: "Cancel a queued or running run (default: the active run). In-flight steps are cancelled on the nodes, then teardown runs; the call returns once the run is over (at most 10s).",
       inputSchema: { runId: z.string().optional().describe("Run id (default: active run)") },
     },
     async (a) => {
       const run = a.runId ? d.runs.get(a.runId) : d.runs.active();
       if (!run) return fail(new StagehandError("BAD_PARAMS", a.runId ? `no live run "${a.runId}"` : "no active run"));
       const ok = run.cancel();
-      return json({ runId: run.id, cancelled: ok, status: run.status });
+      if (ok) await within(run.done, CANCEL_WAIT_MS);
+      return json({ runId: run.id, cancelled: ok, status: run.status, ...(run.result ? {} : { hint: "the run is still finishing its teardown" }) });
     },
   );
 
@@ -590,12 +677,14 @@ export function registerTools(server: McpServer, d: Daemon): void {
     {
       title: "Start a Studio test session",
       description:
-        "Start (or reuse) a Studio test session so later runs and inspect calls are fast: players 0 = Run mode, 1 = Play, 2-8 = multiplayer (Studio simulated players). Waits until the server and all clients are attached and characters are loaded (or 2.5s after the players joined when no character spawns, for games that spawn characters from a menu; use wait: character.loaded in tests then). Fails if Studio has not started the test within 30s or it is not ready within 60s (1.5x for multiplayer). With attach: true Stagehand does not launch Studio. It returns `testArgs` at once; start the test yourself with roblox-assistant `studio_play_debug` (action start, the same mode and players, and these testArgs), then call run_test / run_suite, which wait for the nodes to attach. Attach mode supports play and multiplayer.",
+        "Start (or reuse) a Studio test session so later runs and inspect calls are fast: players 0 = Run mode, 1 = Play, 2-8 = multiplayer (Studio simulated players). Waits until the server and all clients are attached and characters are loaded (or 2.5s after the players joined when no character spawns, for games that spawn characters from a menu; use wait: character.loaded in tests then). Fails if Studio has not started the test within 90s or it is not ready 30s later (1.5x for multiplayer); when that takes longer than `wait` the call returns `state: launching` and later runs wait for the session. With attach: true Stagehand does not launch Studio. It returns `testArgs` at once; start the test yourself with roblox-assistant `studio_play_debug` (action start, the same mode and players, and these testArgs), then call run_test / run_suite, which wait for the nodes to attach. Attach mode supports play and multiplayer.",
       inputSchema: {
         mode: z.enum(["run", "play", "multiplayer"]).optional(),
         players: z.number().int().min(0).max(8).optional(),
         reset: z.enum(["respawn", "hook", "none"]).optional().describe("Reset applied if an existing session is reused (default none)"),
         attach: z.boolean().optional().describe("Do not launch: register the session and return testArgs for an external launcher (roblox-assistant studio_play_debug)"),
+        place: placeArg.optional(),
+        wait: duration.optional().describe("How long this call may block (default 90s)"),
       },
     },
     async (a, extraRaw) => {
@@ -605,6 +694,7 @@ export function registerTools(server: McpServer, d: Daemon): void {
       if (errors.length) return fail(new StagehandError("BAD_PARAMS", JSON.stringify(errors)));
       if (a.attach) {
         try {
+          await d.useStudio(a.place);
           const r = await d.runs.exclusive(() => d.sessions.expect(cfg));
           return json(r);
         } catch (e) {
@@ -612,14 +702,32 @@ export function registerTools(server: McpServer, d: Daemon): void {
         }
       }
       const sink = new ProgressSink(server, extra);
+      const ctrl = new AbortController();
+      const onAbort = () => ctrl.abort();
+      extra.signal.addEventListener("abort", onAbort, { once: true });
       try {
-        const h = await d.runs.exclusive(() =>
-          d.sessions.ensure(cfg, { signal: extra.signal, onProgress: (m) => sink.report(0, undefined, m) }),
-        );
-        await d.sessions.release(h, true);
+        await d.useStudio(a.place);
+        let waiting = true;
+        const launch = d.runs.exclusive(async () => {
+          const handle = await d.sessions.ensure(cfg, { signal: ctrl.signal, onProgress: (m) => void (waiting && sink.report(0, undefined, m)) });
+          await d.sessions.release(handle, true);
+          return handle;
+        });
+        launch.catch(() => {}); // after the cap, a failure shows up as lastSession in stagehand_status
+        const h = await within(launch, a.wait !== undefined ? parseDuration(a.wait) : DEFAULT_WAIT_MS);
+        waiting = false;
+        if (!h) {
+          return json({
+            sessionId: d.sessions.current()?.sessionId ?? null,
+            state: "launching",
+            hint: "Studio is still starting the test. run_steps, run_test and run_suite wait for it; stagehand_status shows its state, and lastSession.reason if it failed.",
+          });
+        }
         return json({ sessionId: h.sessionId, mode: h.mode, players: h.players, reused: h.reused, sessionPlayers: h.record?.sessionPlayers ?? [] });
       } catch (e) {
         return fail(e, nodeHint(d));
+      } finally {
+        extra.signal.removeEventListener("abort", onAbort);
       }
     },
   );
@@ -629,14 +737,18 @@ export function registerTools(server: McpServer, d: Daemon): void {
     {
       title: "Stop the Studio test session",
       description:
-        "End the current Studio test session (EndTest on the server; RunService:Stop via the edit node as fallback, which only works for Run mode) and wait for Studio to confirm the teardown, so a start_session right after it does not race. Also ends a test this daemon launched but lost track of (failed launch, detached server node) when its server node is attached. Refused while a run is active; cancel_run first. With force: true also ends a test launched by another (restarted) daemon or by hand whose server node is attached here; a test driven by another live daemon must be stopped from that daemon or in Studio.",
+        "End the current Studio test session (EndTest on the server; RunService:Stop via the edit node as fallback, which only works for Run mode) and wait for Studio to confirm the teardown, so a start_session right after it does not race. Also ends a test this daemon launched but lost track of (failed launch, detached server node) when its server node is attached. Refused while a run is active; cancel_run first (a run that is being cancelled is waited for). With force: true also ends a test launched by another (restarted) daemon or by hand whose server node is attached here; a test driven by another live daemon must be stopped from that daemon or in Studio.",
       inputSchema: {
         force: z.boolean().optional().describe("Stop whatever test Studio is running, even one launched by another daemon or by hand"),
       },
     },
     async (a) => {
-      if (d.runs.active()) return fail(new StagehandError("SESSION_ERROR", "a run is active; cancel_run first"));
+      const active = d.runs.active();
+      if (active && !active.result && !active.cancelling) return fail(new StagehandError("SESSION_ERROR", "a run is active; cancel_run first"));
       try {
+        if (active && (await within(d.runs.exclusive(async () => true), CANCEL_WAIT_MS)) === null)
+          return fail(new StagehandError("SESSION_ERROR", `run ${active.id} is still finishing; try again in a few seconds`));
+        await d.ensureStudio();
         if (a.force) return json(await d.sessions.stopStudio());
         const r = await d.sessions.stopOwn("stop_session");
         if (!r.ended && !r.hint) return json({ ...r, hint: "no session of this daemon is running and Studio reports no test of ours; pass force: true to stop a test launched elsewhere" });

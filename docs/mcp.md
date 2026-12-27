@@ -1,9 +1,14 @@
 # MCP server (`stagehand-mcp`)
 
-`stagehand-mcp` is a stdio MCP server and HTTP broker. The Studio plugin connects to this broker.
-The daemon selects the first available port in `127.0.0.1:45491`–`45500`. The `STAGEHAND_PORT` variable changes the range start.
+`stagehand-mcp` is a stdio MCP server that drives Roblox Studio. It connects to Studio when a tool needs it, in this order:
+
+1. **Native:** the Studio plugin channel of the roblox-assistant bridge. It uses no port.
+2. **Headless:** Roblox's `StudioMCP`, if a headless Studio has the project's place open.
+3. **HTTP:** a broker on the first available port in `127.0.0.1:45491`–`45500`. The `STAGEHAND_PORT` variable changes the range start.
+
 Each MCP client can run a separate daemon. Each daemon can see all open Studio instances.
-Use `--place` to select a Studio instance. The [architecture document](https://github.com/unix-system/Stagehand/blob/main/docs/architecture.md#mcp-surface-packagesmcpsrcserver) defines the MCP interface.
+An idle daemon releases its port, so that many clients can be open at the same time.
+Use the `place` argument of a tool or `--place` to select a Studio instance. The [architecture document](https://github.com/unix-system/Stagehand/blob/main/docs/architecture.md#mcp-surface-packagesmcpsrcserver) defines the MCP interface.
 
 > This reference describes the definitions in `packages/mcp/src/server/tools.ts`. Your MCP client's input schema is the current source for tool arguments.
 
@@ -52,16 +57,25 @@ Set the root with `--root`. The default is the daemon's working directory.
 | Flag | Meaning |
 |---|---|
 | `--root <dir>` | project dir (tests in `<root>/playtests`, runs in `<root>/.stagehand/runs`; default cwd) |
-| `--port <n>` | start of the broker port range (default `$STAGEHAND_PORT` or 45491); the first free port in `n`..`n+9` is used |
-| `--place <id\|name>` | Studio instance to use when multiple instances are open: a placeId or a case-insensitive substring of the place name (default `$STAGEHAND_PLACE`, else the most recently attached Studio) |
-| `--transport <native\|http\|auto>` | how Studio reaches the daemon (default `$STAGEHAND_TRANSPORT`, else `auto`). `native` uses the roblox-assistant plugin channel only and starts no HTTP broker; `http` is the broker alone; `auto` serves both. The channel SDK is `rml-assistant-bridge/plugin-channels`, found as an installed package, via `RML_BRIDGE_SDK` (path to its `dist/src/plugin-channels.js`), or in the sibling `../roblox-assistant/assistant_bridge` checkout. See [protocol.md](protocol.md#native-transport). |
+| `--port <n>` | start of the broker port range (default `$STAGEHAND_PORT` or 45491); the first free port in `n`..`n+9` is used. If none is free, idle daemons release theirs |
+| `--place <id\|name>` | Studio instance to use when multiple instances are open: a placeId or a case-insensitive substring of the place name (default `$STAGEHAND_PLACE`, else the Studio that matches the project, else the most recently attached one). If the place is not open, tools return an error and do not use a different Studio |
+| `--transport <native\|http\|auto>` | how Studio reaches the daemon (default `$STAGEHAND_TRANSPORT`, else `auto`). `native` uses the roblox-assistant plugin channel only and starts no HTTP broker; `http` is the broker alone; `auto` uses native if a suitable Studio has it, then a headless Studio, then HTTP. The channel SDK is `rml-assistant-bridge/plugin-channels`, found as an installed package, via `RML_BRIDGE_SDK` (path to its `dist/src/plugin-channels.js`), or in the sibling `../roblox-assistant/assistant_bridge` checkout. See [protocol.md](protocol.md#native-transport). |
 | `--idle-timeout <dur>` | end idle Studio sessions after this long (default 120s; 0 = never) |
+| `--launch-timeout <dur>` | how long Studio can take to start a test (default 90s). Increase it for a very large place |
+| `--release-after <dur>` | release the port and the Studio connections after this long without use (default 10m; 0 = never). The next tool that needs Studio opens them again |
 | `--broker-only` | run only the HTTP broker (no MCP stdio), for debugging |
+
+| Environment variable | Meaning |
+|---|---|
+| `STAGEHAND_PORT`, `STAGEHAND_PLACE`, `STAGEHAND_TRANSPORT` | defaults for the flags above |
+| `RML_BRIDGE_SDK` | path of the channel SDK file |
+| `STAGEHAND_WINDOWS_NODE` | for a daemon in WSL: path of the Windows `node.exe` that opens the native channel |
+| `STAGEHAND_STUDIO_MCP` | path of `StudioMCP`, if the daemon does not find it |
 
 ## Live progress in Claude Code
 
 The `stagehand-progress` Claude Code mod shows test progress above the prompt and in a `/stagehand` pane.
-It shows the active step, time limit, logs, results, and a Cancel button. It sends a notification when the run ends.
+It shows the active step, time limit, logs, results, and a Cancel button. It sends a notification when the run ends or waits for you.
 The mod uses `get_run` and `tail_run` through the session's MCP connection.
 Load it with `claude --plugin-dir packages/claude-mod`.
 See the [mod README](https://github.com/unix-system/Stagehand/blob/main/packages/claude-mod/README.md) for details.
@@ -89,7 +103,9 @@ The `write_playtest` prompt packages this workflow as a template.
 ## Tools
 
 This reference describes `packages/mcp/src/server/tools.ts`. Use your MCP client's input schema for the current argument definitions.
-The `?` symbol identifies an optional argument. Durations accept strings such as `"10s"`, `"500ms"`, and `"2m"`, or a number of milliseconds.
+The `?` symbol identifies an optional argument. All tools that use Studio, except `stagehand_status` and `stop_session`, accept `place`.
+This argument selects one of several open Studio instances: a place ID or part of the place name. Later calls use the same instance.
+Durations accept strings such as `"10s"`, `"500ms"`, and `"2m"`, or a number of milliseconds.
 
 | Tool | Purpose |
 |---|---|
@@ -102,6 +118,7 @@ The `?` symbol identifies an optional argument. Durations accept strings such as
 | [`run_suite`](#run_suite) | Run saved tests in sequence, selected by tag or name. The timeout limits how long the call waits. |
 | [`get_run`](#get_run) | Get the available report for an active or completed run. |
 | [`tail_run`](#tail_run) | Get events after a sequence number. Use `waitMs` to wait for new events. |
+| [`resume_run`](#resume_run) | Answer a run that waits in a `pause` step. |
 | [`cancel_run`](#cancel_run) | Cancel a queued or active run. |
 | [`list_tests`](#list_tests) | List saved tests and shared fragments. |
 | [`get_test`](#get_test) | Read a saved test's YAML source. |
@@ -112,8 +129,8 @@ The `?` symbol identifies an optional argument. Durations accept strings such as
 
 ### `stagehand_status`
 
-This tool reports the broker port, Studio nodes, session, active run, and catalog state.
-Call it first to examine the Studio connection.
+This tool connects to Studio if necessary. It reports the transports, Studio nodes, session, active run, and catalog state.
+Call it first to examine the Studio connection. The first call can take a few seconds.
 
 This tool has no arguments. The `studioTest` field reports the test in Studio's shared Launcher, including tests from other daemons.
 The `ours` field identifies a test started by this daemon's port or a session it ended.
@@ -172,7 +189,8 @@ This tool runs unsaved steps in Studio. It starts or reuses a session and return
 The `steps` argument accepts a YAML or JSON step list, or a full playtest document.
 Other arguments override fields in that document.
 Set `session.players` to select Run mode (0), Play (1), or multiplayer (2–8).
-Without a mode or player count, the tool reuses the current session with reset policy `none`.
+Without a mode or player count, the tool reuses the current session with reset policy `none`. The session can still be in its launch.
+A step list never respawns the players of a reused session, unless you set `session.reset`.
 The report identifies this reuse. A client can supply `progressToken` to receive progress updates.
 By default, the call waits up to 90 seconds. It then returns the available report and `runId`.
 
@@ -189,6 +207,10 @@ By default, the call waits up to 90 seconds. It then returns the available repor
 | `ignoreErrors`? | string[] | Lua patterns of known error logs that neither fail steps nor count in `log.noErrors` |
 | `name`? | string | Run name for the report (default adhoc) |
 | `wait`? | boolean \| duration | true/omitted = wait up to 90s; false = return the runId at once; a duration = that cap. Past the cap the partial report is returned and the run continues |
+| `pauses`? | `wait` \| `skip` | `skip` = do not stop at `pause` steps (default `wait`) |
+
+If the run reaches a [`pause` step](spec.md#pause), the call returns immediately. The report tells the agent what the user must do.
+The agent then calls [`tail_run`](#tail_run) with `until: "finished"`.
 
 The step table shows return values from Lua steps and actions as `→ value`.
 The `Vars` section lists saved variables.
@@ -206,6 +228,7 @@ Use `tail_run` or `get_run` to read later results. Set `wait: false` to return t
 | `name` | string | Saved test name |
 | `wait`? | boolean \| duration | see `run_steps` |
 | `timeout`? | string \| number | Override the test's whole-run timeout |
+| `pauses`? | `wait` \| `skip` | see `run_steps` |
 | `vars`? | object | Override/add vars |
 
 ### `run_suite`
@@ -222,6 +245,7 @@ Use `tail_run` with the active run ID to read later results.
 | `names`? | string[] | Run these tests (in order) |
 | `stopOnFailure`? | boolean | Stop after the first failing test (default false) |
 | `timeout`? | string \| number | How long this call may block (default 90s) |
+| `pauses`? | `wait` \| `skip` | `wait` = stop at `pause` steps for the user (default `skip`) |
 
 ### `get_run`
 
@@ -240,18 +264,31 @@ This tool returns events after a specified sequence number.
 Set `afterSeq` to the previous response's `lastSeq` to get new events.
 Set `waitMs` to wait for an event. The maximum is 60 seconds.
 The call returns when an event arrives, the run ends, or the time limit expires.
+Set `until: "finished"` to wait for the end of the run, or for its next pause. The call then also waits through the current pause.
 
 | Arg | Type | Notes |
 |---|---|---|
 | `runId` | string | Run id or "latest" |
 | `afterSeq`? | integer | Only events with seq > afterSeq (default 0) |
 | `limit`? | integer | Max events (default 200) |
-| `waitMs`? | string \| number | Long-poll up to this long for new events (e.g. "30s"; max 60s). Default 0 |
+| `waitMs`? | string \| number | Long-poll up to this long for new events (e.g. "30s"; max 60s). Default 0. With `until: "finished"`: default 10m, max 30m |
+| `until`? | `event` \| `finished` | What `waitMs` waits for (default `event`) |
+
+### `resume_run`
+
+This tool answers a run that waits in a [`pause` step](spec.md#pause).
+Use it when the user answers in the chat and does not press a button in Studio.
+
+| Arg | Type | Notes |
+|---|---|---|
+| `runId`? | string | Run id (default: active run) |
+| `action`? | `continue` \| `problem` \| `stop` | `continue` (default), `problem` = fail the step with the note, `stop` = cancel the run |
+| `note`? | string | What the user said |
 
 ### `cancel_run`
 
 This tool cancels a queued or active run. The default is the active run.
-Stagehand cancels active steps on their nodes, then runs teardown.
+Stagehand cancels active steps on their nodes, then runs teardown. The call returns when the run ends, or after 10 seconds.
 
 | Arg | Type | Notes |
 |---|---|---|
@@ -303,13 +340,15 @@ Set the player count to 0 for Run mode, 1 for Play, or 2–8 for multiplayer.
 It waits for server and client nodes to attach and for characters to load.
 If the game creates no characters, it can return 2.5 seconds after players join.
 For such games, add `wait: character.loaded` after the step that creates a character.
-The launch must start in 30 seconds or less. The session must become available in 60 seconds or less. Multiplayer limits are 1.5 times longer.
+The launch must start in 90 seconds or less (`--launch-timeout`). The session must become available 30 seconds later or earlier. Multiplayer limits are 1.5 times longer.
+If the launch takes longer than `wait`, the call returns `state: "launching"`. The run tools wait for that session.
 
 | Arg | Type | Notes |
 |---|---|---|
 | `mode`? | `run` \| `play` \| `multiplayer` |  |
 | `players`? | integer |  |
 | `reset`? | `respawn` \| `hook` \| `none` | Reset applied if an existing session is reused (default none) |
+| `wait`? | string \| number | How long this call may block (default 90s) |
 | `attach`? | boolean | Do not launch. Register the session and return `testArgs` for an external launcher such as roblox-assistant (see [Use with roblox-assistant](#use-with-roblox-assistant)). Play and multiplayer only |
 
 ### `stop_session`
@@ -319,7 +358,7 @@ If that fails, it tries `RunService:Stop` on the edit node. This alternative ope
 For Play or multiplayer, the alternative returns `ended: false`.
 The tool waits up to 20 seconds for Studio to confirm the stop through `studioStopped`.
 It can also stop an untracked test started by this daemon, if the test's server node is attached.
-Cancel an active run with `cancel_run` before you use this tool.
+Cancel an active run with `cancel_run` before you use this tool. The tool waits for a canceled run to finish its teardown.
 With `force: true`, it can stop an attached test started manually or by a restarted daemon.
 Use the controlling daemon or Studio to stop a test that belongs to a different active daemon.
 
@@ -344,6 +383,12 @@ To let roblox-assistant start the playtest instead of the plugin:
 5. `stop_session` ends the test through `EndTest`.
 
 Attach mode supports Play and multiplayer. Run mode needs the plugin launcher, so omit `attach` for it.
+
+Other roblox-assistant features that Stagehand uses:
+
+- **Native channel:** the bridge's plugin channel carries the daemon's commands without HTTP. It is the default when available.
+- **Window control:** the bridge shows and docks the progress widget in test windows. See [Progress widget](plugin.md#progress-widget).
+- **Headless Studio:** the `studio_workspace` tool with `backend: headless` opens a place without a window. See [Headless Studio](plugin.md#headless-studio).
 | `vars`? | object |  |
 
 ## Resources

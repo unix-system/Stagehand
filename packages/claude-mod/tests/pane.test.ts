@@ -19,7 +19,7 @@ describe('renderPane', () => {
       { runId: 'r_1', name: 'spawn-two-players', status: 'passed' as const, durationMs: 21_300, failingStep: null, reason: null },
       { runId: 'r_2', name: 'round-flow', status: 'failed' as const, durationMs: 9_000, failingStep: 's4', reason: 'GUI not found' },
     ]
-    const tree = renderPane(fakeEls, { live: null, history, confirmCancel: false, width: 100, rows: 40, logLines: 8 }, { onCancel() {}, onCopyReport() {} })
+    const tree = renderPane(fakeEls, { live: null, history, confirmCancel: false, width: 100, rows: 40, logLines: 8 }, { onCancel() {}, onContinue() {}, onCopyReport() {} })
     const text = JSON.stringify(tree)
     expect(text).toContain('spawn-two-players')
     expect(text).toContain('round-flow')

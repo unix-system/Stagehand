@@ -24,15 +24,27 @@ steps:
 1. Build the daemon: `pnpm install && pnpm build` (Node 20+, pnpm 10). This produces the `stagehand-mcp`
    binary at `packages/mcp/dist/index.js`.
 2. Register it with your agent, from your game's project directory, e.g.
-   `claude mcp add stagehand -- node /path/to/Stagehand/packages/mcp/dist/index.js` (broker port `45491`,
-   override with `--port` or `STAGEHAND_PORT`). See [docs/mcp.md](docs/mcp.md).
+   `claude mcp add stagehand -- node /path/to/Stagehand/packages/mcp/dist/index.js`. It reaches Studio over
+   the native plugin channel when the roblox-assistant bridge is installed, else over HTTP on the first free
+   port from `45491`. See [docs/mcp.md](docs/mcp.md).
 3. Build and install the Studio plugin: `rojo build plugin --plugin Stagehand.rbxm` (or
-   `rojo build plugin -o Stagehand.rbxm` and copy it into your plugins folder). Allow localhost HTTP when
-   Studio prompts. See [docs/plugin.md](docs/plugin.md).
+   `rojo build plugin -o Stagehand.rbxm` and copy it into your plugins folder). Allow localhost HTTP if
+   Studio prompts. Headless Studios need no plugin. See [docs/plugin.md](docs/plugin.md).
 4. Optional: expose game-defined `game.*` actions with the `hooks/` package (`StagehandHooks`); the example
    place maps it from `hooks/src` via Rojo.
 5. Try the example: `rojo build examples/place -o StagehandExample.rbxl`, open it in Studio, and point the
    daemon at `--root examples` to run the playtests in `examples/playtests/`.
+
+## Pausing for a person
+
+A `pause` step hands the game to you in the middle of a test, for example to try what the agent changed:
+
+```yaml
+  - { pause: "Try the new dash with Q. Does the speed feel right?", as: p1, save: feedback }
+```
+
+The run waits until you press **Continue** in the Stagehand Progress panel or the banner in the game view, answer
+in the chat, or make its `until` condition true. See [docs/writing-tests.md](docs/writing-tests.md#pause-for-the-user).
 
 ## Repo layout
 

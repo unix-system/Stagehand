@@ -55,8 +55,8 @@ accepted), Roblox toolchain **Rojo + Wally + Lune**.
 
 Three deliverables:
 
-1. **`stagehand-mcp`** (TypeScript, `packages/mcp`): MCP server over stdio + local HTTP **broker** on
-   `127.0.0.1:45491` (configurable) + **engine** (compile spec → plan → dispatch segments → report) +
+1. **`stagehand-mcp`** (TypeScript, `packages/mcp`): MCP server over stdio + the transports to Studio (native
+   plugin channel, headless `StudioMCP`, local HTTP **broker** on the first free port from `127.0.0.1:45491`) + **engine** (compile spec → plan → dispatch segments → report) +
    **stores** (tests on disk, run history).
 2. **`stagehand-plugin`** (Luau, Rojo → `Stagehand.rbxm`, `plugin/`): one plugin, one entry script. On load
    it detects its DataModel kind and becomes an **edit**, **server** or **client** node. Edit node also shows
@@ -137,12 +137,16 @@ RemoteEvents to cross the boundary; the engine routes.
    nodes attach (server + N clients) and each client has a character or is explicitly characterless. With
    `reuse`, a matching live session is reused after applying `reset` (`respawn` = `LoadCharacter()` for
    actors + clear captured logs; `hook` = call `game.reset`). Idle sessions end after 120s (configurable).
+   The daemon itself is lazy: it opens its transports when a tool needs Studio, native first, and gives the port
+   and the pipes back after 10 idle minutes, so any number of MCP clients can share ten ports.
 4. **Dispatch** (`engine/run.ts`): segments go to nodes via the broker command queue; the node's `Runner`
    executes steps sequentially and streams `step.started/passed/failed` + log events; the segment result
    returns; next segment. Waits are **signal-first** on the node (`CollectionService:GetInstanceAddedSignal`,
    `GetAttributeChangedSignal`, `GetPropertyChangedSignal`, `ChildAdded`, `CharacterAdded`, `PlayerAdded`),
    falling back to Heartbeat polling (≤60 Hz) for predicates that have no signal. Timeouts are enforced on
-   the node and again in the daemon (node timeout + 2s).
+   the node and again in the daemon (node timeout + 2s). A `pause` step is a plan node of its own: the daemon
+   stops the run's clock, sends the pause with the progress snapshot, and waits for the answer from a widget or
+   banner (`pause.response`), from the agent (`resume_run`), or from its `until` condition.
 5. **Failure** — a failing step cancels in-flight segments on all nodes, runs `teardown`, and the run
    finishes `failed` with `{ step, reason, expected, actual, node, logsAround }`. Output errors captured via
    `LogService.MessageOut` on every node are attributed to the active step.
@@ -151,6 +155,10 @@ RemoteEvents to cross the boundary; the engine routes.
    and `logging` messages so the agent sees steps as they pass.
 
 ## Node protocol (broker ↔ plugin)
+
+Three carriers for the same messages, all ending in one `NodeRegistry` (`broker/nodes.ts`): HTTP
+(`broker/http.ts`, below), the Studio plugin channel (`broker/native/`, preferred) and StudioMCP for headless
+Studios (`broker/studiomcp/`). See [protocol.md](protocol.md#native-transport).
 
 HTTP, JSON, localhost only, 25s long-poll. Nodes identify by `{ role, placeId, placeName, sessionId,
 playerName, userId, pluginVersion }`; `sessionId` comes from `StudioTestService:GetTestArgs()` inside a
@@ -215,7 +223,7 @@ descriptions so `list_actions` documents them for agents.
 Tools: `stagehand_status`, `list_actions`, `inspect(path | tag | class, depth)` (lets agents discover
 remotes, teams, tools, GUI paths), `validate_test(spec | name)`, `run_steps(steps, session?)` (ad hoc,
 unsaved), `run_test(name, wait=true, timeout)`, `run_suite(tag | names)`, `get_run(id)`, `tail_run(id,
-afterSeq)`, `cancel_run(id)`, `list_tests`, `get_test`, `save_test(name, spec)`, `delete_test`,
+afterSeq, until)`, `resume_run(id, action, note)`, `cancel_run(id)`, `list_tests`, `get_test`, `save_test(name, spec)`, `delete_test`,
 `start_session(mode, players, attach?)`, `stop_session`. With `attach`, an external launcher
 (roblox-assistant `studio_play_debug`) starts the test with the returned `testArgs`; one-off Luau goes to
 roblox-assistant too.
@@ -231,18 +239,22 @@ Stagehand/
   packages/mcp/                 # stagehand-mcp (bin: stagehand-mcp)
     src/index.ts                # stdio entry; starts broker
     src/server/{tools,resources,prompts}.ts
-    src/broker/{http,nodes,protocol}.ts
+    src/broker/{http,nodes,places,protocol,rpc}.ts
+    src/broker/native/          # Studio plugin channel (roblox-assistant bridge), test panels, WSL helper
+    src/broker/studiomcp/       # headless Studios: finds StudioMCP, injects the node, mailbox
     src/engine/{compile,plan,run,sessions,reporter}.ts
     src/spec/{schema,loader,catalog,selectors,values}.ts
     src/store/{tests,runs}.ts
+    scripts/                    # build: bundle + packed plugin (dist/headless.luau) + schema copy
     test/                       # vitest: compile, routing, selectors, fake-node broker tests
   plugin/                       # Rojo project → Stagehand.rbxm
     default.project.json  wally.toml  selene.toml  stylua.toml
     src/init.server.luau        # detect DataModel kind, start node (+UI in edit)
     src/{Node,Runner,Resolve,Conditions,Registry,Launcher,LogCapture}.luau
-    src/Transport/{Http,Remote}.luau
+    src/Headless.luau           # entry of the node injected into a headless Studio
+    src/Transport/{Http,Remote,Native,Link,Peer,Mailbox}.luau
     src/Actions/{Session,Player,Character,Input,Gui,Remote,Instance,Log,GameHooks,Lua}.luau
-    src/UI/                     # dock widget
+    src/UI/                     # dock widget, progress panel, pause card and banner, input overlay
     tests/                      # Lune tests for Resolve/Conditions/Registry with a fake DataModel
   hooks/                        # stagehand-hooks Wally package
   schema/{playtest.schema.json,catalog.json}   # generated + committed

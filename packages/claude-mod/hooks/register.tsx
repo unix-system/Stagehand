@@ -52,6 +52,7 @@ export const register: Register = (on, options) => {
       return `stagehand ${RUN_GLYPH[live.status]} ${live.name} ${live.status} · ${live.counts.passed}/${live.total} passed in ${fmtSeconds(live.elapsedMs)}`
     }
     if (live.launchMessage && live.steps.length === 0) return `stagehand ~ ${live.launchMessage}`
+    if (live.paused) return `stagehand ‖ ${live.name} waits for you: ${truncate(live.paused.message, 60)}`
     const s = runningStep(live)
     const step = s ? ` · ${s.tag} ${truncate(s.label, 40)} ${elapsedText(s.elapsedMs ?? 0, s.timeoutMs)}` : ''
     return `stagehand ▶ ${live.name} ${live.finished}/${live.total}${step}`
@@ -88,6 +89,11 @@ export const register: Register = (on, options) => {
         if (!opts.autoOpen) return
         if (isFullscreen === undefined) autoOpenPending = live.runId
         else if (isFullscreen) void $.ui.open({ id: PANE, title: 'Stagehand' })
+      },
+      onPause: (live) => {
+        const text = `${live.name} waits for you${live.paused?.tag ? ` (window of ${live.paused.tag})` : ''}: ${live.paused?.message ?? ''}`
+        $.ui.toast(text, { timeoutMs: 8000 })
+        if (opts.notify) void $.ui.notify(text, { title: 'Stagehand' })
       },
       onFinish: (live) => {
         const fail = live.failure
@@ -227,6 +233,16 @@ export const register: Register = (on, options) => {
             $.ui.toast(res.isError ? `stagehand: cancel failed` : `⊘ cancelling ${current.name}`)
           } catch {
             $.ui.toast('stagehand: cancel failed (daemon not reachable)')
+          }
+        },
+        onContinue: async () => {
+          const current = await read($, liveAtom)
+          if (!current?.paused) return
+          try {
+            const res = await $.mcp.call(SERVER, 'resume_run', { runId: current.runId })
+            if (res.isError) $.ui.toast('stagehand: the run is no longer paused')
+          } catch {
+            $.ui.toast('stagehand: continue failed (daemon not reachable)')
           }
         },
         onCopyReport: async () => {

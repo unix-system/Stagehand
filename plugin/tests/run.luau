@@ -9,6 +9,7 @@ require("./Runner.spec")
 require("./Node.spec")
 require("./Native.spec")
 require("./Http.spec")
+require("./Mailbox.spec")
 require("./Motion.spec")
 require("./ProgressModel.spec")
 

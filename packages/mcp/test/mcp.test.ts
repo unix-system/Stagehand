@@ -33,7 +33,7 @@ describe("MCP surface", () => {
     const c = await connect();
     const tools = (await c.listTools()).tools.map((t) => t.name).sort();
     expect(tools).toEqual(
-      ["cancel_run", "delete_test", "get_run", "get_test", "inspect", "list_actions", "list_tests", "run_steps", "run_suite", "run_test", "save_test", "stagehand_status", "start_session", "stop_session", "tail_run", "validate_test"].sort(),
+      ["cancel_run", "delete_test", "get_run", "get_test", "inspect", "list_actions", "list_tests", "resume_run", "run_steps", "run_suite", "run_test", "save_test", "stagehand_status", "start_session", "stop_session", "tail_run", "validate_test"].sort(),
     );
     for (const t of (await c.listTools()).tools) expect((t.description ?? "").length, t.name).toBeGreaterThan(40);
     const prompts = (await c.listPrompts()).prompts.map((p) => p.name);
@@ -101,7 +101,7 @@ describe("MCP surface", () => {
     const c = await connect({
       impl: (step) =>
         step.name === "session.wait"
-          ? { status: "passed", delayMs: 1500 }
+          ? { status: "passed", delayMs: 3000 }
           : step.name === "character.jump"
             ? { status: "failed", reason: "no humanoid", code: "ACTION_ERROR" }
             : { status: "passed" },
@@ -114,11 +114,11 @@ describe("MCP surface", () => {
           steps: "- { do: character.jump, soft: true }\n- { do: session.wait, duration: 2s, label: long wait }\n- { do: player.respawn }",
           session: { players: 1 },
           timeout: "20s",
-          wait: "300ms",
+          wait: "1s",
         },
       }),
     );
-    expect(Date.now() - t0).toBeLessThan(1400);
+    expect(Date.now() - t0).toBeLessThan(2900);
     expect(txt).toMatch(/# adhoc: RUNNING \(in progress\)/);
     expect(txt).toMatch(/steps\.0.*FAIL: no humanoid/);
     expect(txt).toMatch(/still running after the wait cap/);

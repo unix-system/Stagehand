@@ -15,6 +15,9 @@ const HELP = `stagehand-mcp [options]
   --transport <mode>    native | http | auto (default $STAGEHAND_TRANSPORT or auto): native = Studio plugin channel only,
                         no HTTP broker; http = HTTP broker only; auto = both (the plugin picks one route per attachment)
   --idle-timeout <dur>  end idle Studio sessions after this long (default 120s; 0 = never)
+  --launch-timeout <dur> how long Studio may take to start a test (default 90s; big places need more)
+  --release-after <dur> give up the port and the Studio connections after this long without use (default 10m; 0 = never);
+                        the next tool that needs Studio opens them again
   --broker-only         run only the HTTP broker (no MCP stdio), for debugging
   -h, --help
 `;
@@ -32,6 +35,8 @@ async function main(): Promise<void> {
       transport: { type: "string" },
       "allow-eval": { type: "boolean", default: false }, // removed with eval_lua; accepted and ignored so old configs still start
       "idle-timeout": { type: "string" },
+      "launch-timeout": { type: "string" },
+      "release-after": { type: "string" },
       "broker-only": { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -45,18 +50,26 @@ async function main(): Promise<void> {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`invalid port ${values.port}`);
   const transport = String(values.transport ?? process.env.STAGEHAND_TRANSPORT ?? "auto");
   if (transport !== "native" && transport !== "http" && transport !== "auto") throw new Error(`invalid --transport ${transport} (native | http | auto)`);
+  const dur = (key: "idle-timeout" | "launch-timeout" | "release-after"): number | undefined =>
+    values[key] === undefined ? undefined : parseDuration(numOrDur(values[key]));
   const daemon = new Daemon({
     root: values.root ?? process.cwd(),
     port,
     transport,
+    lazy: !values["broker-only"],
+    releaseAfterMs: dur("release-after"),
     place: values.place ?? process.env.STAGEHAND_PLACE,
-    sessions: values["idle-timeout"] !== undefined ? { idleTimeoutMs: parseDuration(numOrDur(values["idle-timeout"])) } : undefined,
+    sessions: { idleTimeoutMs: dur("idle-timeout"), startTimeoutMs: dur("launch-timeout") },
   });
-  await daemon.start().catch((e) => {
-    // also reported via stagehand_status; MCP keeps serving offline tools
-    process.stderr.write(`stagehand-mcp: broker not listening: ${daemon.brokerError ?? (e as Error).message}\n`);
-  });
-  if (values["broker-only"]) return;
+  if (values["broker-only"]) {
+    await daemon.start().catch((e) => {
+      process.stderr.write(`stagehand-mcp: broker not listening: ${daemon.brokerError ?? (e as Error).message}\n`);
+    });
+    return;
+  }
+  // A failure nobody waited for must not take the session's daemon down.
+  process.on("unhandledRejection", (e) => process.stderr.write(`[stagehand] unhandled: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}\n`));
+  // MCP first: clients give up on a server that is slow to answer, and Studio is only looked for when needed.
   const server = createMcpServer(daemon);
   await server.connect(new StdioServerTransport());
   const shutdown = async () => {

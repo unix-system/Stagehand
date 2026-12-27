@@ -1,6 +1,7 @@
 # Studio plugin
 
-The Stagehand plugin creates a node in each Studio DataModel. Each node receives commands from the local `stagehand-mcp` daemon over HTTP.
+The Stagehand plugin creates a node in each Studio DataModel. Each node receives commands from the local `stagehand-mcp` daemon.
+It uses the native Studio channel if the roblox-assistant bridge is available, and HTTP if it is not. See [Transports](#transports).
 Install the plugin once. The daemon then uses it to start sessions and run test steps.
 
 ## Install
@@ -26,7 +27,7 @@ The **Stagehand** toolbar button opens the dock widget. The widget contains the 
 
 ## HTTP permission prompt
 
-The plugin connects to `http://127.0.0.1:45491`–`45500`.
+This section applies to the HTTP transport. The plugin connects to `http://127.0.0.1:45491`–`45500`.
 The `Stagehand.Port` plugin setting and `STAGEHAND_PORT` daemon variable change the range start.
 Studio asks for permission to access `127.0.0.1`. Select **Allow**.
 This permission applies to the plugin and host. It does not depend on `HttpService.HttpEnabled` in Game Settings.
@@ -35,7 +36,8 @@ If access was denied, open **Plugins → Manage Plugins → Stagehand → (edit 
 Give the plugin permission to connect to `127.0.0.1`.
 Studio can request this permission again when a server or client node first connects. Give permission in that window also.
 
-Each MCP client runs a daemon on the next available port. Edit nodes attach to each daemon, so every daemon sees open Studio instances.
+Each MCP client runs a daemon. A daemon takes the next available port only when a tool needs Studio, and releases it when it is idle.
+Edit nodes attach to each daemon, so every daemon sees open Studio instances. See [port allocation](protocol.md#port-allocation).
 Test server and client nodes connect only to the daemon that started their session.
 Studio runs one test at a time. A new launch fails until the current test ends.
 
@@ -43,20 +45,38 @@ Studio runs one test at a time. A new launch fails until the current test ends.
 
 | Setting `Stagehand.Transport` | Behavior |
 |---|---|
-| `auto` (default) | Native when the roblox-assistant bridge observer registers the plugin's channel endpoint within 6 s, otherwise HTTP. Decided once per plugin load. |
+| `auto` (default) | Native when the roblox-assistant bridge observer registers the plugin's channel endpoint in 6 s or less, otherwise HTTP. Decided once per plugin load. |
 | `native` | Plugin channel only. The plugin makes **no** HTTP request (no health scan, attach, poll, event flush or result POST) and no permission prompt appears. If the observer never registers, the dock says so and nothing else is attempted. |
 | `http` | The behavior described in "HTTP permission prompt". |
 
 Native needs Windows Studio 0.746.0.7461264 with the bridge package installed (close Studio, run
-`assistant_bridge/tools/install-bridge.ps1`, restart) and a daemon started with `--transport native` or `auto`. In
-native mode the Edit DataModel owns one channel session per daemon and relays the server and client DataModels
+`assistant_bridge/tools/install-bridge.ps1`, restart) and a daemon started with `--transport native` or `auto`
+(the default). A daemon in WSL also needs Node.js on Windows. In native mode the Edit DataModel owns one channel session per daemon and relays the server and client DataModels
 of a test over `PluginConnectionService`; those DataModels need no HTTP access at all. Run mode on that build spawns
 a real server plugin peer and no client peers: the peer is preferred, and the in-process server node (used where Run
-simulates inside the edit DataModel) is only started when the Edit DataModel positively reports it is running, and
+simulates inside the edit DataModel) is only started when the Edit DataModel positively reports the Run state, and
 is retired if a real server peer attaches. The dock shows `Native: …` instead of the scanned port range.
+
+In `auto` mode, the daemon looks for native Studio instances first. It opens its HTTP port only if it finds no suitable one, or as a fallback for a test.
 
 The channel is a trusted-local transport: any installed plugin could impersonate Stagehand's endpoint. See the
 bridge's `STAGEHAND_TRANSPORT.md` and [protocol.md](protocol.md#native-transport).
+
+## Headless Studio {#headless-studio}
+
+A headless Studio does not load plugins. The daemon thus injects the plugin's node through `StudioMCP`, which Roblox installs with Studio.
+You do not install or configure anything. Open the place headless, for example with the `studio_workspace` tool of roblox-assistant (`backend: headless`).
+The daemon uses a headless Studio in two cases:
+
+- The place matches the project: the place ID or name agrees with the project folder or its `*.project.json` files.
+- You select it with the `place` argument of a tool, or with `--place`.
+
+All steps operate, including `gui.*`, `input.*`, and game hooks. These limits apply:
+
+- Studio permits one player, so multiplayer tests need a normal Studio window.
+- There are no widgets. Stagehand skips `pause` steps.
+
+See [the protocol](protocol.md#headless-transport) for the details.
 
 ## How nodes map to DataModels
 
@@ -104,15 +124,34 @@ If the overlay cannot show an indicator, the test step continues. The node gives
 
 The daemon sends progress snapshots to the **Stagehand Progress** dock widget.
 The widget code is in `plugin/src/UI/Progress.luau`. The layout code is in `UI/ProgressModel.luau`.
-In the edit window, the widget opens on the left when a session starts.
-It shows **Starting session** until a snapshot arrives.
-Client windows do not open the widget automatically. Select **Progress** in the client window's Stagehand toolbar.
+In the edit window, the widget opens when a session starts. It shows **Starting session** until a snapshot arrives.
 Dock the widget at the required position. Studio restores that position for later tests.
+
+Studio gives each test window its own copy of the widget and hides it. With the native transport, the daemon shows this copy when the test starts.
+It docks the copy at the position of the edit widget. In a multiplayer test, it does this in each client window.
+The daemon does this once per test window. If you close the widget, it stays closed for that test.
+With the HTTP transport, select **Progress** in the client window's Stagehand toolbar.
 
 - **Header:** shows the run name, status, progress bar, and results by target. The subtitle identifies the active step.
 - **Running step:** shows elapsed time and the time limit, for example `2.4s / 10s`. A bar turns amber after 75% of the limit. Completed steps show their duration.
 - **Client windows:** mark local steps with **YOU**. Consecutive steps on other targets appear in a single expandable group. The active or first failed group expands automatically. Select **MINE / ALL** to control grouping. The main window always lists all steps.
+- **Short panels:** a panel with little height shows the header in one line, so that the steps stay visible.
 - **Labels:** show the step's `label` value. Lua steps without labels show their code. Add a label to each Lua step.
+
+### Pauses {#pauses}
+
+When the run waits in a [`pause` step](spec.md#pause), the widget shows **YOUR TURN** with the message, the remaining time, and these buttons:
+
+| Button | Result |
+|---|---|
+| **Continue** | the run continues. The shortcut in the banner is Ctrl+Enter |
+| **Report a problem** | the step fails with your note as the reason |
+| **Stop run** | Stagehand cancels the run |
+
+You can write a note before you select a button. The agent reads the note in the report.
+The client window also shows the message in a banner at the top of the game view, so you do not need the widget.
+Select **Hide** to make the banner small while you play.
+In a multiplayer test, only the window of the step's player shows the banner. The other widgets show the player's number in the title.
 
 ## Phase 0 spike checklist
 
@@ -124,10 +163,10 @@ If client nodes do not load, Stagehand uses an injected client runtime with the 
 
 **Daemon not found** (the widget shows *disconnected* or `stagehand_status` lists no nodes)
 
-1. Make sure that the MCP client runs `stagehand-mcp`.
+1. Make sure that the MCP client runs `stagehand-mcp`. Call `stagehand_status`: the daemon connects only when a tool needs Studio.
 2. Examine the daemon's `STAGEHAND_PORT` and the plugin's `Stagehand.Port` settings.
 3. Examine localhost access permissions.
-4. Find if a different process uses port 45491.
+4. Read `broker.error` in `stagehand_status`. If all ports are in use, it names the project of each daemon that holds one.
 5. If needed, select an available port range for both the daemon and plugin.
 6. Run `curl http://127.0.0.1:45491/v1/health` to examine the broker.
 

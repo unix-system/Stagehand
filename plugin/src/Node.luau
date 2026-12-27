@@ -48,7 +48,8 @@ Node.CHARACTER_GRACE = 8
 -- a second or two of joining, so none by now means the game spawns them itself (menu, team pick).
 Node.NO_CHARACTER_GRACE = 2.5
 
-local TERMINAL = { ["step.passed"] = true, ["step.failed"] = true, ["step.skipped"] = true }
+-- Events that are sent at once instead of with the next batch.
+local TERMINAL = { ["step.passed"] = true, ["step.failed"] = true, ["step.skipped"] = true, ["pause.response"] = true }
 
 local function orNull(v: any): any
 	if v == nil then
@@ -701,7 +702,22 @@ function handlers.progress(self, params)
 		-- Only the edit DataModel's widget docks reliably; test DataModels open it from the toolbar.
 		ui.progressUI = require(script.Parent.UI.Progress).new(self.plugin, { autoOpen = self.role == "edit" })
 	end
-	ui.progressUI:update(params, if self.role == "client" then "client#" .. tostring(self.playerIndex) else nil)
+	local pause = params.pause
+	ui.progressUI:update(
+		params,
+		if self.role == "client" then "client#" .. tostring(self.playerIndex) else nil,
+		type(pause) == "table"
+				and function(action: string, note: string)
+					self:emit({
+						type = "pause.response",
+						runId = params.runId,
+						stepId = pause.stepId,
+						action = action,
+						note = note,
+					})
+				end
+			or nil
+	)
 	return Json.object({})
 end
 

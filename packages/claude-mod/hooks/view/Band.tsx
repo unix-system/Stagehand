@@ -57,6 +57,25 @@ export function renderBand(els: Els, live: LiveRun, width: number): RenderElemen
     )
   }
 
+  if (live.paused) {
+    return (
+      <Box flexDirection="column">
+        <Text wrap="truncate-end">
+          <Text color="warning" weight="semibold">
+            ‖ {live.name} waits for you{live.paused.tag ? ` (${live.paused.tag})` : ''}:
+          </Text>{' '}
+          {live.paused.message}
+        </Text>
+        <Box flexDirection="row" justifyContent="space-between">
+          <Text dimColor wrap="truncate-end">
+            {`  press Continue in Studio${live.paused.until ? `, or it goes on by itself on ${live.paused.until}` : ''} · ${fmtSeconds(live.paused.leftMs)} left`}
+          </Text>
+          <Text dimColor>/stagehand</Text>
+        </Box>
+      </Box>
+    )
+  }
+
   const running = runningStep(live)
   const last = lastFinishedStep(live)
   const counter = `${live.finished}/${live.total}`

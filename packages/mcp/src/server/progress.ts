@@ -77,6 +77,10 @@ export function describeEvent(ev: RunEvent): string | null {
       return `${id} skip ${d} (${String(ev.reason ?? "")})`;
     case "step.cancelled":
       return `${id} cancelled ${d}`;
+    case "run.paused":
+      return `PAUSED at ${id}, waiting for the person at Studio: ${String(ev.message)}`;
+    case "run.resumed":
+      return `${id} ${String(ev.action)} by ${String(ev.by)}${ev.note ? `: ${String(ev.note)}` : ""}`;
     case "log":
       return `[${String(ev.role)}] ${String(ev.level)}: ${String(ev.message)}`;
     case "run.finished":

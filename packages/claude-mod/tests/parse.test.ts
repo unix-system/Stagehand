@@ -91,6 +91,14 @@ describe('toLive', () => {
     expect(other?.lastSeq).toBe(0)
   })
 
+  test('maps a pause while the run waits', () => {
+    const paused = { stepId: 's3', message: 'Try the dash', actor: { name: 'p2', playerIndex: 2 }, until: 'character.near', elapsedMs: 5000, timeoutMs: 60_000 }
+    expect(toLive(partial('running', { paused }), null, NOW)?.paused).toEqual({ stepId: 's3', message: 'Try the dash', tag: 'P2', until: 'character.near', leftMs: 55_000 })
+    expect(toLive(partial('running', { paused: { ...paused, actor: null, until: null } }), null, NOW)?.paused).toMatchObject({ tag: null, until: null })
+    expect(toLive(partial('running', { paused: null }), null, NOW)?.paused).toBeNull()
+    expect(toLive(partial('cancelled', { paused }), null, NOW)?.paused).toBeNull()
+  })
+
   test('maps a failed run with its failure', () => {
     const failed = partial('failed', {
       finishedAt: new Date(NOW).toISOString(),

@@ -14,7 +14,8 @@ While a run started with `run_test`, `run_steps` or `run_suite` is active you ge
   status glyph, target, label and duration or live budget bar, failed steps with reason and hint, the last
   game log lines, `Cancel run` (press twice) and `Copy report path`, and the last five runs under `Recent`.
 - **The status line** under the prompt (`stagehand ▶ spawn-two-players 7/16 · P1 click Play 2.4s / 10s`).
-- **A toast and a native notification** when the run finishes.
+- **A toast and a native notification** when the run finishes, and when it waits for you in a `pause` step. The band,
+  the pane and the status line then show what to do; `Continue` in the pane answers like the button in Studio.
 
 Everything is read over the session's own `stagehand` MCP connection (`get_run format:"json"` and
 `tail_run`), so it always follows the daemon this Claude Code session talks to, even when several daemons
@@ -39,7 +40,7 @@ Set under `/config` (or `pluginConfigs["stagehand-progress"].options` in setting
 |---|---|---|
 | `pollMs` | 600 | poll interval while a run is active |
 | `autoOpen` | true | open the pane when a run starts, where it docks (fullscreen) |
-| `notify` | true | native notification when a run finishes |
+| `notify` | true | native notification when a run finishes or waits for you |
 | `historySize` | 5 | runs kept under Recent |
 | `logLines` | 8 | game log lines in the pane |
 

@@ -40,6 +40,18 @@ export type RunFailure = {
   hint: string | null
 }
 
+/** The run waits in a `pause` step for the person at Studio. */
+export type RunPause = {
+  stepId: string
+  message: string
+  /** Tag of the player whose window it is about (`P2`); null when any will do. */
+  tag: string | null
+  /** The condition that ends the pause by itself. */
+  until: string | null
+  /** Time left at the last poll tick. */
+  leftMs: number
+}
+
 export type LiveRun = {
   runId: string
   name: string
@@ -54,6 +66,7 @@ export type LiveRun = {
   finished: number
   counts: { passed: number; failed: number; skipped: number; cancelled: number; pending: number }
   steps: StepView[]
+  paused: RunPause | null
   failure: RunFailure | null
   softFailures: number
   /** tail_run cursor. */

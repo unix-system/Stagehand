@@ -75,14 +75,14 @@ function walkList(list: unknown[], base: PathPart[], out: Array<Diagnostic & { p
 
 function walkStep(step: unknown, parts: PathPart[], out: Array<Diagnostic & { parts: PathPart[] }>, c: Compiled) {
   if (!step || typeof step !== "object" || Array.isArray(step)) {
-    out.push(diag(parts, "a step must be a map with one verb key (do | wait | expect | lua | parallel | each | use)"));
+    out.push(diag(parts, "a step must be a map with one verb key (do | wait | expect | lua | pause | parallel | each | use)"));
     return;
   }
   const s = step as Step;
   const verbs = VERBS.filter((v) => v in s);
   if (verbs.length === 0) {
     out.push(
-      diag(parts, `step has no verb; use exactly one of do | wait | expect | lua | parallel | each | use (keys: ${Object.keys(s).join(", ")})`),
+      diag(parts, `step has no verb; use exactly one of do | wait | expect | lua | pause | parallel | each | use (keys: ${Object.keys(s).join(", ")})`),
     );
     return;
   }
@@ -110,6 +110,7 @@ function diag(parts: PathPart[], message: string): Diagnostic & { parts: PathPar
 
 const MODIFIER_HINT: Record<string, string> = {
   lua: "lua steps accept only: lua, as, on, timeout, soft, label, save, if",
+  pause: "pause steps accept only: pause, as, until, timeout, onTimeout, soft, label, save, if",
   parallel: "parallel steps accept only: parallel, soft, label, if (put `as` on the inner steps)",
   each: "each steps accept only: each, soft, label, if",
   use: "use steps accept only: use, as, vars, soft, label, if",
@@ -168,6 +169,7 @@ function messageFor(e: AjvError, verb?: string): string {
       if (e.schemaPath.includes("actorName")) return "must be an actor name like p1 or blue";
       if (e.schemaPath.includes("ident")) return "must be an identifier ([A-Za-z_][A-Za-z0-9_]*)";
       if (e.instancePath.endsWith("/name")) return "must be lowercase kebab-case (^[a-z0-9][a-z0-9-]*$)";
+      if (e.instancePath.endsWith("/wait")) return 'must be a condition name like "character.loaded", or a duration like "8s"';
       return `must match ${String(p.pattern)}`;
     case "not":
       return verb === "do" ? 'use a `lua:` step instead of `do: lua`' : "conflicting verb keys";

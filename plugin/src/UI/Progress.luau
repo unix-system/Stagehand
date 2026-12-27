@@ -17,26 +17,14 @@
 
 local Config = require(script.Parent.Parent.Config)
 local Env = require(script.Parent.Parent.Env)
+local Kit = require(script.Parent.Kit)
 local Model = require(script.Parent.ProgressModel)
+local PauseCard = require(script.Parent.PauseCard)
 
 local Progress = {}
 Progress.__index = Progress
 
-local C = {
-	bg = Color3.fromRGB(20, 22, 27),
-	row = Color3.fromRGB(255, 255, 255),
-	text = Color3.fromRGB(236, 238, 242),
-	muted = Color3.fromRGB(148, 154, 166),
-	running = Color3.fromRGB(86, 156, 255),
-	passed = Color3.fromRGB(64, 196, 120),
-	failed = Color3.fromRGB(240, 88, 88),
-	skipped = Color3.fromRGB(110, 116, 128),
-	warn = Color3.fromRGB(240, 170, 60),
-	track = Color3.fromRGB(52, 56, 66),
-}
-C.pending = C.muted
-C.cancelled = C.skipped
-C.error = C.failed
+local C = Kit.C
 
 local RUN_LABEL = {
 	running = "Running",
@@ -46,34 +34,9 @@ local RUN_LABEL = {
 	error = "Error",
 }
 
-local HEADER_H = 96 -- header + title + subtitle + summary + bar, incl. padding
 local PULSE_PERIOD = 0.9
 
-local function new(className: string, props: { [string]: any }, children: { Instance }?): Instance
-	local inst = Instance.new(className)
-	for k, v in pairs(props) do
-		if k ~= "Parent" then
-			inst[k] = v
-		end
-	end
-	for _, c in ipairs(children or {}) do
-		c.Parent = inst
-	end
-	inst.Parent = props.Parent
-	return inst
-end
-
-local function corner(r: number): UICorner
-	return new("UICorner", { CornerRadius = UDim.new(0, r) }) :: UICorner
-end
-
-local function text(props: { [string]: any }): TextLabel
-	props.BackgroundTransparency = 1
-	props.Font = props.Font or Enum.Font.GothamMedium
-	props.TextColor3 = props.TextColor3 or C.text
-	props.TextXAlignment = props.TextXAlignment or Enum.TextXAlignment.Left
-	return new("TextLabel", props) :: TextLabel
-end
+local new, corner, text = Kit.new, Kit.corner, Kit.text
 
 local function hex(c: Color3): string
 	return c:ToHex()
@@ -84,9 +47,9 @@ Progress.tag = Model.tag
 Progress.summarize = Model.summarize
 
 --- `opts.autoOpen` (default true): open the widget when a session starts and on each new run. Test
---- DataModels pass false: Studio floats their widgets in the middle of the viewport instead of using the
---- initial dock state, so there the widget only opens from its toolbar button and Studio restores it
---- (open, and docked wherever the user put it) on later tests.
+--- DataModels pass false: a widget opened from there floats in the middle of the viewport. A daemon on the
+--- native channel shows and docks it from outside instead (docs/plugin.md "Progress widget"); otherwise it
+--- opens from its toolbar button.
 function Progress.new(plugin: Plugin, opts: { autoOpen: boolean? }?)
 	local self = setmetatable({
 		autoOpen = not (opts and opts.autoOpen == false),
@@ -138,7 +101,7 @@ function Progress.new(plugin: Plugin, opts: { autoOpen: boolean? }?)
 	})
 
 	local head = new("Frame", {
-		Size = UDim2.new(1, 0, 0, HEADER_H - 10),
+		Size = UDim2.new(1, 0, 0, Model.HEADER_FULL - 10),
 		BackgroundTransparency = 1,
 		Parent = root,
 	}, { new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 5) }) })
@@ -152,13 +115,15 @@ function Progress.new(plugin: Plugin, opts: { autoOpen: boolean? }?)
 		ScaleType = Enum.ScaleType.Fit,
 		Parent = brand,
 	})
-	text({
+	self.head = head
+	self.brand = text({
 		Text = "STAGEHAND",
 		TextSize = 11,
 		TextColor3 = C.muted,
 		Font = Enum.Font.GothamBold,
 		Position = UDim2.fromOffset(24, 0),
 		Size = UDim2.new(0.5, -24, 1, 0),
+		TextTruncate = Enum.TextTruncate.AtEnd,
 		Parent = brand,
 	})
 	self.pill = new("TextLabel", {
@@ -234,10 +199,21 @@ function Progress.new(plugin: Plugin, opts: { autoOpen: boolean? }?)
 		{ corner(2) }
 	)
 
+	self.pausePane = new("ScrollingFrame", {
+		Name = "PausePane",
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 4,
+		ScrollBarImageColor3 = C.muted,
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		CanvasSize = UDim2.new(),
+		Visible = false,
+		Parent = root,
+	}) :: ScrollingFrame
+	-- inset by the width of its outline, and clear of the scroll bar
+	self.pauseCard = PauseCard.new(self.pausePane, { Position = UDim2.fromOffset(1, 1), Size = UDim2.new(1, -6, 0, 0) })
 	self.list = new("ScrollingFrame", {
 		Name = "Steps",
-		Position = UDim2.fromOffset(0, HEADER_H),
-		Size = UDim2.new(1, 0, 1, -HEADER_H),
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
 		ScrollBarThickness = 4,
@@ -247,7 +223,37 @@ function Progress.new(plugin: Plugin, opts: { autoOpen: boolean? }?)
 		Parent = root,
 	}, { new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2) }) }) :: ScrollingFrame
 
+	self.root = root
+	self:_layout()
+	local function relayout()
+		self:_layout()
+	end
+	root:GetPropertyChangedSignal("AbsoluteSize"):Connect(relayout)
+	self.pauseCard.frame:GetPropertyChangedSignal("AbsoluteSize"):Connect(relayout)
+
 	return self
+end
+
+--- Fit header, pause card and step list to the height the panel has.
+function Progress:_layout()
+	local height = self.root.AbsoluteSize.Y - 20 -- its padding
+	local card = self.pauseCard.frame
+	local paused = card.Visible
+	if paused then
+		self.pauseCard:setTight(Model.tightCard(height))
+	end
+	local at = Model.layout(height, if paused then card.AbsoluteSize.Y else nil)
+	self.head.Visible = at.header ~= "none"
+	for _, line in ipairs({ self.title, self.subtitle, self.summary }) do
+		line.Visible = at.header == "full"
+	end
+	self.brand.Text = if at.header == "full" then "STAGEHAND" else self.title.Text
+	self.brand.TextColor3 = if at.header == "full" then C.muted else C.text
+	self.pausePane.Visible = paused
+	self.pausePane.Position = UDim2.fromOffset(0, at.top)
+	self.pausePane.Size = UDim2.new(1, 0, 0, at.cardHeight)
+	self.list.Position = UDim2.fromOffset(0, at.listTop)
+	self.list.Size = UDim2.new(1, 0, 0, math.max(0, height - at.listTop))
 end
 
 -- Rows -----------------------------------------------------------------------------------------
@@ -471,6 +477,10 @@ function Progress:_tick()
 		self:_stopHeartbeat()
 		return
 	end
+	self.pauseCard:tick()
+	if self.banner then
+		self.banner:tick()
+	end
 	for i, s in ipairs(snap.steps or {}) do
 		if tostring(s.status) == "running" then
 			local row = self.rows[i]
@@ -545,6 +555,8 @@ function Progress:_renderStep(order: number, i: number, s, mine: string?, runnin
 			else ""
 		row.time.TextColor3 = C.muted
 	end
+	-- the time is right-aligned in a monospaced font and grows to the left, towards the label
+	row.label.Size = UDim2.new(1, -(72 + math.max(38, #row.time.Text * 6)), 0, 16)
 	row.reason.Position = UDim2.fromOffset(16, if st == "running" then 22 else 18)
 	row.reason.Text = if st == "failed" and s.reason then tostring(s.reason) else ""
 	row.reason.Visible = row.reason.Text ~= ""
@@ -673,6 +685,22 @@ function Progress:_render()
 	end
 end
 
+--- Show or clear the pause of a run, in the widget and, in a test window, over the game.
+function Progress:_renderPause(pause: any?, mine: string?, answer: PauseCard.Answer?)
+	if pause and self.autoOpen and pause.stepId ~= self.pauseCard.key then
+		self.widget.Enabled = true -- the run needs an answer, even when the widget was closed before
+	end
+	self.pauseCard:set(pause, mine, answer)
+	self:_layout()
+	local banner = if pause then Model.pauseView(pause, mine).banner else false
+	if banner and not self.banner then
+		self.banner = PauseCard.banner()
+	end
+	if self.banner then
+		self.banner:set(if banner then pause else nil, mine, answer)
+	end
+end
+
 --- Open the widget as soon as a test session launches, before the daemon has a run to report.
 --- Clears the previous run; the first snapshot of the next run replaces this placeholder.
 function Progress:starting(sessionId: string?, detail: string?)
@@ -681,6 +709,7 @@ function Progress:starting(sessionId: string?, detail: string?)
 	self.expanded = {}
 	self:_stopHeartbeat()
 	self:_pulse(nil)
+	self:_renderPause(nil)
 	for _, row in pairs(self.rows) do
 		row.frame.Visible = false
 	end
@@ -689,6 +718,7 @@ function Progress:starting(sessionId: string?, detail: string?)
 	end
 	self.scopeButton.Visible = false
 	self.title.Text = "Starting session"
+	self:_layout()
 	self.subtitle.Text = (if sessionId then sessionId else "Test session") .. (if detail then ` · {detail}` else "")
 	self.summary.Text = ""
 	self.pill.Text = "Starting"
@@ -700,8 +730,9 @@ function Progress:starting(sessionId: string?, detail: string?)
 	end
 end
 
---- Apply a progress snapshot. `mine` ("client#N") marks this window's own steps as YOU.
-function Progress:update(snap: any, mine: string?)
+--- Apply a progress snapshot. `mine` ("client#N") marks this window's own steps as YOU; `answer` sends the
+--- person's reply to the snapshot's `pause` back to the daemon.
+function Progress:update(snap: any, mine: string?, answer: PauseCard.Answer?)
 	local steps = type(snap.steps) == "table" and snap.steps or {}
 	local total = tonumber(snap.total) or #steps
 	local finished = tonumber(snap.finished) or 0
@@ -720,7 +751,12 @@ function Progress:update(snap: any, mine: string?)
 	self.mine = mine
 
 	self.title.Text = tostring(snap.name or "playtest")
-	self.pill.Text = RUN_LABEL[status] or status
+	local pause = if status == "running" and type(snap.pause) == "table" then snap.pause else nil
+	self:_renderPause(pause, mine, answer)
+	if pause then
+		color = C.warn
+	end
+	self.pill.Text = if pause then "Your turn" else RUN_LABEL[status] or status
 	self.pill.TextColor3, self.pill.BackgroundColor3 = color, color
 	self:_pillPulse(status == "running", color)
 	self.bar.BackgroundColor3 = color
@@ -756,6 +792,9 @@ function Progress:destroy()
 	self:_stopHeartbeat()
 	self:_pulse(nil)
 	self:_pillPulse(false, C.muted)
+	if self.banner then
+		self.banner:destroy()
+	end
 	if self.widget then
 		self.widget:Destroy()
 	end

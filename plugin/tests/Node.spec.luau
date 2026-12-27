@@ -405,4 +405,56 @@ describe("Node", function()
 		local _, Instance = Setup.dataModel()
 		graceCase("s_3", Instance.new("Model"), 0.8, 0.5) -- a model with no Humanoid yet
 	end)
+
+	it("a progress snapshot with a pause hands the widget an answer function that reports back at once", function()
+		Setup.world()
+		local tr = fakeTransport()
+		local shown = {}
+		local ui = {
+			progressUI = {
+				update = function(_, snap, mine, answer)
+					table.insert(shown, { snap = snap, mine = mine, answer = answer })
+				end,
+				destroy = function() end,
+			},
+		}
+		tr.commands = {
+			{ id = "c_1", type = "progress", params = { runId = "r_1", status = "running", steps = {} } },
+			{
+				id = "c_2",
+				type = "progress",
+				params = {
+					runId = "r_1",
+					status = "running",
+					steps = {},
+					pause = { stepId = "steps.1", message = "x" },
+				},
+			},
+		}
+		local node = Node.new({ role = "edit", transport = tr, version = "0.1.0", ui = ui, plugin = {} })
+		node:start()
+		truthy(
+			waitFor(function()
+				return #shown == 2
+			end),
+			"snapshots shown: " .. #shown
+		)
+		eq(shown[1].answer, nil)
+		shown[2].answer("problem", "the dash is too short")
+		local function response()
+			for _, e in ipairs(tr.events) do
+				if e.type == "pause.response" then
+					return e
+				end
+			end
+			return nil
+		end
+		truthy(waitFor(response), "no pause.response")
+		local e = response()
+		eq(e.runId, "r_1")
+		eq(e.stepId, "steps.1")
+		eq(e.action, "problem")
+		eq(e.note, "the dash is too short")
+		node:stop()
+	end)
 end)

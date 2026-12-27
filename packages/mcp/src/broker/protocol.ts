@@ -76,7 +76,7 @@ export const attachRequestSchema = z.object({
   userId: z.number().int().nullable().optional().transform((v) => v ?? null),
   playerIndex: z.null().optional(),
   pluginVersion: z.string(),
-  transport: z.enum(["http", "remote", "native"]).optional().default("http"),
+  transport: z.enum(["http", "remote", "native", "studiomcp"]).optional().default("http"),
   instanceId: z.string().nullable().optional().transform((v) => v ?? null),
 });
 export type AttachRequest = z.infer<typeof attachRequestSchema>;
@@ -153,7 +153,8 @@ export interface Actor {
   playerIndex: number;
 }
 
-export type Verb = "do" | "wait" | "expect" | "lua";
+/** `pause` steps run in the daemon and never reach a node. */
+export type Verb = "do" | "wait" | "expect" | "lua" | "pause";
 
 /** A step as sent inside run_segment. */
 export interface WireStep {

@@ -5,6 +5,8 @@ import type { NodeRegistry } from "../broker/nodes.js";
 import type { Run } from "./run.js";
 
 export const PROGRESS_INTERVAL_MS = 150;
+/** A paused run repeats its snapshot: a window that missed it would leave the user without a Continue button. */
+export const PAUSED_INTERVAL_MS = 5_000;
 
 export function pushProgress(run: Run, registry: NodeRegistry, intervalMs = PROGRESS_INTERVAL_MS): void {
   let ready = false;
@@ -29,8 +31,10 @@ export function pushProgress(run: Run, registry: NodeRegistry, intervalMs = PROG
       ...(r.status === "running" && r.startedAt != null ? { elapsedMs: now - r.startedAt } : {}),
       ...(r.durationMs != null ? { durationMs: r.durationMs } : {}),
     }));
-    const snapshot = { runId: run.id, name: run.name, status: run.status, total: run.totalSteps, finished: run.finishedSteps, steps };
+    const pause = run.paused();
+    const snapshot = { runId: run.id, name: run.name, status: run.status, total: run.totalSteps, finished: run.finishedSteps, steps, ...(pause ? { pause } : {}) };
     for (const n of targets) registry.send(n.nodeId, "progress", snapshot, { timeoutMs: 5_000 }).catch(() => {});
+    if (pause) timer = setTimeout(send, PAUSED_INTERVAL_MS);
   };
 
   const off = run.on((ev) => {
@@ -44,6 +48,10 @@ export function pushProgress(run: Run, registry: NodeRegistry, intervalMs = PROG
       off();
       return;
     }
-    if (ready && !timer && (ev.type === "session.ready" || ev.type.startsWith("step."))) timer = setTimeout(send, intervalMs);
+    if (!ready) return;
+    if (ev.type === "run.paused" || ev.type === "run.resumed") {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(send, 0);
+    } else if (!timer && (ev.type === "session.ready" || ev.type.startsWith("step."))) timer = setTimeout(send, intervalMs);
   });
 }

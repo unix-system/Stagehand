@@ -29,6 +29,16 @@ export interface PlanStep extends WireStep {
   display: string;
 }
 
+/** Wait for the person at Studio, or for `until`. Runs in the daemon. */
+export interface PauseNode {
+  kind: "pause";
+  step: PlanStep;
+  /** Condition that ends the pause by itself; not a step of the report. */
+  until: PlanStep | null;
+  onTimeout: "fail" | "continue";
+  ifVar: string | null;
+}
+
 export interface SegmentNode {
   kind: "segment";
   id: string;
@@ -62,7 +72,7 @@ export interface GroupNode {
   children: PlanNode[];
 }
 
-export type PlanNode = SegmentNode | DaemonNode | ParallelNode | GroupNode;
+export type PlanNode = SegmentNode | DaemonNode | PauseNode | ParallelNode | GroupNode;
 
 export interface Plan {
   name: string;
@@ -88,7 +98,7 @@ export function stepsOf(nodes: PlanNode[]): PlanStep[] {
   const out: PlanStep[] = [];
   for (const n of nodes) {
     if (n.kind === "segment") out.push(...n.steps);
-    else if (n.kind === "daemon") out.push(n.step);
+    else if (n.kind === "daemon" || n.kind === "pause") out.push(n.step);
     else if (n.kind === "parallel") for (const b of n.branches) out.push(...stepsOf(b));
     else out.push(...stepsOf(n.children));
   }
@@ -104,6 +114,8 @@ export function describePlan(plan: Plan): string[] {
         lines.push(`${indent}${n.id} -> ${targetKey(n.target)}${n.ifVar ? ` (if $${n.ifVar})` : ""}: ${n.steps.map((s) => s.id).join(", ")}`);
       } else if (n.kind === "daemon") {
         lines.push(`${indent}daemon: ${n.step.id} ${n.step.display}`);
+      } else if (n.kind === "pause") {
+        lines.push(`${indent}pause: ${n.step.id} ${n.step.display}${n.until ? ` (until ${n.until.display})` : ""}`);
       } else if (n.kind === "parallel") {
         lines.push(`${indent}parallel ${n.stepId}${n.ifVar ? ` (if $${n.ifVar})` : ""}`);
         n.branches.forEach((b, i) => {

@@ -1,0 +1,17 @@
+name: try-the-gun
+description: Hands you the Gun, waits while you try it, then checks the rest
+tags: [manual]
+session: { players: 1 }
+steps:
+  - { do: player.setTeam, as: p1, team: Blue }
+  - { do: game.requestSpawn, as: p1 }
+  - { wait: character.loaded, as: p1, timeout: 10s }
+  - { do: character.equipTool, as: p1, tool: Gun }
+  - { expect: instance.hasTag, target: "@p1.character", tag: Hostile, within: 2s }
+  # The run waits here until you press Continue in Studio. run_suite skips pauses unless it gets pauses: wait.
+  - pause: You hold the Gun. Walk around with it and check that it looks right in your hand.
+    as: p1
+    timeout: 5m
+    save: feedback
+  - { do: character.unequip, as: p1 }
+  - { expect: character.hasTool, as: p1, tool: Gun, equipped: false, within: 2s }

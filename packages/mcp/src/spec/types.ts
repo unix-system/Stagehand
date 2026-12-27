@@ -42,5 +42,5 @@ export interface Diagnostic {
   line?: number;
 }
 
-export const VERBS = ["do", "wait", "expect", "lua", "parallel", "each", "use"] as const;
+export const VERBS = ["do", "wait", "expect", "lua", "pause", "parallel", "each", "use"] as const;
 export type StepVerb = (typeof VERBS)[number];

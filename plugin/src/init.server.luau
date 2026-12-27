@@ -108,6 +108,13 @@ local function main()
 			elseif mode == "native" then
 				warn("[Stagehand] native transport only, and the Edit DataModel is unreachable: " .. tostring(why))
 				return
+			elseif port == 0 then
+				warn(
+					"[Stagehand] native route unavailable ("
+						.. tostring(why)
+						.. ") and its daemon has no HTTP port open"
+				)
+				return
 			else
 				warn("[Stagehand] native route unavailable (" .. tostring(why) .. "); using HTTP with a request budget")
 			end
@@ -122,7 +129,7 @@ local function main()
 		)
 		-- A server peer always offers the HTTP relay, even when it itself is native: a client that could not reach
 		-- the Edit hub falls back to it instead of finding no relay at all.
-		if role == "server" and Config.USE_REMOTE_RELAY then
+		if role == "server" and Config.USE_REMOTE_RELAY and port ~= 0 then
 			Remote.serve(Http.new(port))
 		end
 		if not transport then

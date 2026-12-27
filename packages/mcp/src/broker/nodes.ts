@@ -14,6 +14,7 @@ import {
   type SessionPlayer,
   StagehandError,
 } from "./protocol.js";
+import { type PlaceHints, placeScore } from "./places.js";
 
 export interface NodeInfo {
   nodeId: string;
@@ -25,7 +26,7 @@ export interface NodeInfo {
   userId: number | null;
   playerIndex: number | null;
   pluginVersion: string;
-  transport: "http" | "remote" | "native";
+  transport: "http" | "remote" | "native" | "studiomcp";
   instanceId: string | null;
   orphan: boolean;
   attachedAt: number;
@@ -49,6 +50,8 @@ interface PendingCommand {
  * transport, which owns ordering, retry and durability; it only throws when the node can no longer be reached.
  */
 export interface NodeSink {
+  /** Which transport the node came in over (default `native`). */
+  kind?: "native" | "studiomcp";
   push(nodeId: string, command: Command): void;
 }
 
@@ -131,6 +134,9 @@ export class NodeRegistry {
   private commandCounter = 0;
   private sweeper: NodeJS.Timeout | null = null;
   private preferredPlace: string | null = null;
+  private placeHints: PlaceHints | null = null;
+  /** The Studio in use: later calls stay with it even when another Studio attaches after it. */
+  private pinned: { key: string; placeId: number; placeName: string } | null = null;
   private readonly idPrefix: string;
 
   constructor(opts: RegistryOptions = {}) {
@@ -183,9 +189,25 @@ export class NodeRegistry {
   /** Studio to prefer when several edit nodes are attached (placeId or place-name substring). */
   setPreferredPlace(place: string | null): void {
     this.preferredPlace = place && place.trim() ? place.trim() : null;
+    const pin = this.pinned;
+    if (pin && this.preferredPlace && !matchesPlace(this.preferredPlace, pin)) this.pinned = null;
   }
 
-  /** Edit nodes, newest attach first, with the preferred one (see `findEdit`) marked. */
+  getPreferredPlace(): string | null {
+    return this.preferredPlace;
+  }
+
+  /** What the project says about its place; breaks ties between several open Studios. */
+  setPlaceHints(hints: PlaceHints | null): void {
+    this.placeHints = hints;
+  }
+
+  /** Stay with this Studio from now on (it hosts the current session). */
+  pinEdit(node: NodeInfo): void {
+    this.pinned = { key: node.instanceId ?? node.nodeId, placeId: node.placeId, placeName: node.placeName };
+  }
+
+  /** Edit nodes, newest attach first, with the one tools use (see `findEdit`) marked. */
   edits(): Array<NodeInfo & { selected: boolean }> {
     const chosen = this.findEdit();
     return this.list()
@@ -194,24 +216,42 @@ export class NodeRegistry {
       .map((n) => ({ ...n, selected: n.nodeId === chosen?.nodeId }));
   }
 
-  private matchesPreferredPlace(n: NodeInfo): boolean {
-    const p = this.preferredPlace;
-    if (!p) return false;
-    if (/^\d+$/.test(p) && n.placeId === Number(p)) return true;
-    return (n.placeName ?? "").toLowerCase().includes(p.toLowerCase());
-  }
-
+  /**
+   * The Studio to use: the given place, else the one in use, the preferred place (--place or a tool's `place`),
+   * the one that matches the project, and last the newest. Newest first within each step, because a reloaded
+   * plugin gets a new instanceId and its stale predecessor lingers until it expires.
+   */
   findEdit(placeId?: number | null): NodeInfo | undefined {
-    // Newest attach first: a reloaded plugin gets a new instanceId, and its stale predecessor lingers
-    // until it expires. With several Studios open the preferred place (--place) wins.
     const edits = this.list()
       .filter((n) => n.role === "edit")
       .reverse(); // Map keeps insertion (= attach) order
-    return (
-      (placeId != null && edits.find((n) => n.placeId === placeId)) ||
-      edits.find((n) => this.matchesPreferredPlace(n)) ||
-      edits[0]
-    );
+    if (edits.length < 2) return edits[0];
+    const pin = this.pinned;
+    const pinned =
+      pin &&
+      (edits.find((n) => (n.instanceId ?? n.nodeId) === pin.key) ??
+        edits.find((n) => n.placeId === pin.placeId && n.placeName === pin.placeName));
+    if (placeId != null && pinned?.placeId !== placeId) {
+      const same = edits.find((n) => n.placeId === placeId);
+      if (same) return same;
+    }
+    if (pinned) return pinned;
+    const preferred = this.preferredPlace;
+    const asked = preferred ? edits.find((n) => matchesPlace(preferred, n)) : undefined;
+    if (asked) return asked;
+    const best = Math.max(...edits.map((n) => placeScore(this.placeHints, n)));
+    return edits.find((n) => placeScore(this.placeHints, n) === best);
+  }
+
+  /** How well a place fits the project (see `placeScore`). */
+  scorePlace(place: { placeId: number; placeName: string }): number {
+    return placeScore(this.placeHints, place);
+  }
+
+  /** Does the Studio `findEdit` returns satisfy the preferred place (true when none is set)? */
+  preferredAttached(): boolean {
+    const p = this.preferredPlace;
+    return !p || this.list().some((n) => n.role === "edit" && matchesPlace(p, n));
   }
 
   findServer(sessionId: string): NodeInfo | undefined {
@@ -250,6 +290,11 @@ export class NodeRegistry {
   /** Drop one node (e.g. a stray server after end_session). */
   drop(nodeId: string, reason: string): void {
     if (this.nodes.has(nodeId)) this.detach(nodeId, reason);
+  }
+
+  /** Drop every node of one transport kind (the daemon closed that transport). */
+  dropTransport(kinds: Array<NodeInfo["transport"]>, reason: string): void {
+    for (const r of [...this.nodes.values()]) if (kinds.includes(r.info.transport)) this.detach(r.info.nodeId, reason);
   }
 
   /** Drop every node of a session (e.g. after end_session). */
@@ -306,7 +351,7 @@ export class NodeRegistry {
       lastSeen: now,
       catalogHash: null,
     };
-    if (sink) info.transport = "native";
+    if (sink) info.transport = sink.kind ?? "native";
     this.nodes.set(nodeId, {
       info,
       queue: [],
@@ -577,6 +622,12 @@ export class NodeRegistry {
     return r.lastSeq;
   }
 
+  /** An event about a node that its transport reports on the node's behalf. */
+  report(nodeId: string, event: { type: string } & Record<string, unknown>): void {
+    const r = this.nodes.get(nodeId);
+    if (r) this.emit({ kind: "event", node: { ...r.info }, event: { seq: 0, t: 0, ...event } });
+  }
+
   private onSessionReady(r: NodeRecord, ev: NodeEvent): void {
     const sessionId = (typeof ev.sessionId === "string" ? ev.sessionId : null) ?? r.info.sessionId;
     if (!sessionId || r.info.role !== "server" || r.info.orphan) return;
@@ -609,6 +660,12 @@ export class NodeRegistry {
     let next = players.length;
     for (const c of unmatched) c.info.playerIndex = ++next;
   }
+}
+
+/** `place` is a placeId or a case-insensitive part of the place name. */
+export function matchesPlace(place: string, n: { placeId: number; placeName: string }): boolean {
+  if (/^\d+$/.test(place) && n.placeId === Number(place)) return true;
+  return (n.placeName ?? "").toLowerCase().includes(place.toLowerCase());
 }
 
 function matchPlayer(

@@ -14,6 +14,7 @@ A playtest is a list of steps. Each step has exactly one **verb**:
 | `wait: <condition>` | Wait until the condition is true | still false at `timeout` |
 | `expect: <condition>` | Compare the condition now, or until the `within` time limit | false; aborts the run unless `soft: true` |
 | `lua: <code>` | run Lua code | the code errors |
+| `pause: <text>` | Ask the user at Studio to do something, and wait | the user reports a problem, or does not answer before `timeout` (default 15m) |
 | `parallel:` / `each:` | run steps at the same time / once per actor | any non-soft branch fails |
 
 Use `do` to change game state. Use `wait` to wait for a condition. Use `expect` to compare the actual result with the expected result. Use `wait` instead of a fixed delay. To give time for a result, use `expect` with `within`.
@@ -27,6 +28,31 @@ A step contains a verb, optional modifiers, and action or condition parameters.
 The modifiers are `as`, `on`, `timeout`, `within`, `soft`, `label`, `save`, `if`, and `with`.
 If a parameter has the same name as a modifier, put it under `with: { … }`.
 Validation reports a missing required parameter if a modifier uses its name.
+
+## Let the user try something {#pause-for-the-user}
+
+Add a `pause` step at the point where a person must act or give an opinion. Write what to do in a full sentence:
+
+```yaml
+steps:
+  - { do: game.requestSpawn, as: p1 }
+  - { wait: character.loaded, as: p1 }
+  - { pause: "Try the new dash with Q. Does the speed feel right?", as: p1, save: feedback }
+  - { expect: character.alive, as: p1 }
+```
+
+The run waits until the user selects **Continue** in the **Stagehand Progress** panel or in the banner in the game view.
+The user can add a note or report a problem. The report shows both.
+Add `until` to continue without a click when the user has done the action:
+
+```yaml
+- pause: Walk to the Blue spawn.
+  as: p1
+  until: { wait: character.near, as: p1, to: [120, 5, -40], radius: 10 }
+```
+
+Suites skip pauses, so a saved test must also pass without the user's action. See [Pauses](spec.md#pause) for all fields.
+To let the user try a change without a saved test, use `run_steps` with a `pause` as the last step.
 
 ## Label your steps
 
@@ -181,7 +207,7 @@ Read it in this order:
 
 After a non-soft failure, Stagehand marks later steps `skipped` with reason `aborted`. Teardown still runs.
 By default, `run_test` and `run_steps` return after 90 seconds, even if the run continues.
-Use the returned `runId` with `get_run` or `tail_run` to read subsequent results.
+Use the returned `runId` with `get_run` or `tail_run` to read subsequent results. Use `tail_run` with `until: "finished"` to wait for the end.
 
 Roblox reserves Escape and other menu keys. These keys do not reach the game through `input.key`.
 Use a menu button or game hook to close a menu.

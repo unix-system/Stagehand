@@ -52,6 +52,20 @@ export interface StepRecord {
   skipReason?: string;
 }
 
+/** A `pause` step that is waiting right now. */
+export interface PauseInfo {
+  stepId: string;
+  message: string;
+  /** Player whose window the pause is meant for; null = every window. */
+  actor: Actor | null;
+  /** What ends the pause by itself, for display. */
+  until: string | null;
+  elapsedMs: number;
+  timeoutMs: number;
+}
+
+export type PauseAction = "continue" | "problem" | "stop";
+
 export interface FailureInfo {
   step: string | null;
   display: string | null;
@@ -89,4 +103,5 @@ export interface RunResult {
 export interface PartialRunResult extends Omit<RunResult, "status" | "finishedAt"> {
   status: RunStatus;
   finishedAt: string | null;
+  paused?: PauseInfo | null;
 }

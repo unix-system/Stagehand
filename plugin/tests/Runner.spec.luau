@@ -180,6 +180,36 @@ describe("Runner.runSegment", function()
 		eq(reasons["steps.3"], "aborted")
 	end)
 
+	it("save on wait and expect keeps what was observed", function()
+		Setup.world()
+		local runner = Runner.new(fakeNode())
+		local res = runner:runSegment({
+			segmentId = "seg_save",
+			steps = {
+				step(
+					"a",
+					"expect",
+					"instance.childCount",
+					{ target = "Workspace.Map.Lamps", op = "gte", value = 1 },
+					{ save = "lamps" }
+				),
+				step(
+					"b",
+					"wait",
+					"instance.childCount",
+					{ target = "Workspace.Map.Lamps", op = "gte", value = 1 },
+					{ save = "again" }
+				),
+				step("c", "expect", "instance.exists", { target = "Workspace.Map" }),
+			},
+		})
+		eq(res.status, "passed")
+		eq(res.vars.lamps.value, 3)
+		eq(res.vars.again.value, 3)
+		eq(res.steps[1].value.value, 3)
+		eq(res.steps[3].value, nil, "nothing is sent for a step without save")
+	end)
+
 	it("maps errors to protocol codes", function()
 		Setup.world()
 		local node = fakeNode()

@@ -12,10 +12,11 @@ export function schemaDir(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
     override,
-    // src/spec or dist/spec -> packages/mcp -> repo root /schema
+    // From source (here = packages/mcp/src/spec) and from the bundle (here = packages/mcp/dist): the repo's own files.
     path.resolve(here, "../../../../schema"),
-    // bundled copy: dist/schema (here = dist/spec)
-    path.resolve(here, "../schema"),
+    path.resolve(here, "../../../schema"),
+    // An installed package: the copy next to the bundle.
+    path.resolve(here, "schema"),
     path.resolve(here, "../../dist/schema"),
   ].filter((p): p is string => !!p);
   for (const c of candidates) {

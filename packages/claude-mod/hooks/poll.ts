@@ -38,6 +38,8 @@ export type PollDeps = {
   onFinish: (live: LiveRun) => void
   /** First tick that saw the run as live (auto-open the pane). */
   onRunSeen: (live: LiveRun) => void
+  /** The run began to wait for the person at Studio. */
+  onPause: (live: LiveRun) => void
   /** Every tick that produced a view (status line). */
   onTick: (live: LiveRun | null) => void
 }
@@ -158,7 +160,8 @@ async function tick(): Promise<void> {
 
 async function step(p: Poller, d: PollDeps): Promise<void> {
   const now = Date.now()
-  const got = await call('get_run', { runId: p.runId, format: 'json' })
+  const asked = p.runId // the tool result may pin the run while this call is under way
+  const got = await call('get_run', { runId: asked, format: 'json' })
   const body = got && !got.isError ? tryJson(mcpText(got)) : null
   if (!body) {
     p.misses++
@@ -174,7 +177,7 @@ async function step(p: Poller, d: PollDeps): Promise<void> {
 
   // `latest` still names the run that was newest before this call: nothing has started yet.
   const bodyRunId = typeof body.runId === 'string' ? body.runId : null
-  if (p.runId === 'latest' && bodyRunId && bodyRunId === p.lastSeenRunId) {
+  if (asked === 'latest' && bodyRunId && bodyRunId === p.lastSeenRunId) {
     if (p.launchMessage) {
       const msg = p.launchMessage
       await d.setLive((live) => (live && live.runId === 'pending' ? { ...live, launchMessage: msg } : launchPlaceholder(msg, now)))
@@ -215,6 +218,7 @@ async function step(p: Poller, d: PollDeps): Promise<void> {
     p.seen = true
     d.onRunSeen(done)
   }
+  if (done.paused && (isNew || prev?.paused?.stepId !== done.paused.stepId)) d.onPause(done)
   d.onTick(done)
 
   if (isTerminal(done.status)) {
@@ -254,6 +258,7 @@ function launchPlaceholder(message: string, now: number): LiveRun {
     finished: 0,
     counts: { passed: 0, failed: 0, skipped: 0, cancelled: 0, pending: 0 },
     steps: [],
+    paused: null,
     failure: null,
     softFailures: 0,
     lastSeq: 0,

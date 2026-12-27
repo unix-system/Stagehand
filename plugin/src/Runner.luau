@@ -314,7 +314,7 @@ function Runner:_runStep(seg, step, vars)
 		cancelSignal = seg.cancelSignal,
 	})
 	if status == "passed" then
-		return true, nil, nil
+		return true, if step.save ~= nil and step.save ~= Json.null then actual else nil, nil
 	elseif status == "cancelled" then
 		return fail(Errors.new("CANCELLED", "cancelled"))
 	end

@@ -411,9 +411,42 @@ describe("validation errors", () => {
     expect(errorsOf({ name: "x", steps: [] }).join()).toMatch(/at least 1/);
     expect(errorsOf(s([{ do: "lua" }])).join()).toMatch(/lua/);
   });
+  it("wait with a duration sleeps, and is explained when it is neither", () => {
+    for (const [w, ms] of [["8s", 10_000], [12, 14_000], ["250ms", 10_000]] as const) {
+      const v = validateInput(s([{ wait: w }]), Catalog.load());
+      expect(v.errors).toEqual([]);
+      expect(v.plan!.allSteps[0]).toMatchObject({ verb: "do", name: "session.wait", params: { duration: w }, timeoutMs: ms });
+    }
+    expect(errorsOf(s([{ wait: "8 seconds" }])).join()).toMatch(/steps\[0\]\.wait: must be a condition name .* or a duration/);
+  });
+  it("lua code that uses $var is pointed at vars.x", () => {
+    const v = validateInput({ ...s([{ lua: "return $goal .. '$other'", label: "x" }]), vars: { goal: 1 } }, Catalog.load());
+    expect(v.warnings.map((d) => d.message)).toEqual(["$goal is not replaced inside lua code; read it as vars.goal"]);
+  });
+  it("pause steps compile to their own plan node", () => {
+    const step = { pause: "Try the dash,\nthen continue", as: "p1", until: { wait: "character.near", to: [0, 5, 0] }, timeout: "5m", onTimeout: "continue", save: "note" };
+    const v = validateInput(s([{ do: "character.jump", as: "p1" }, step, { expect: "lua", code: "return vars.note == ''", label: "no note" }]), Catalog.load());
+    expect(v.errors).toEqual([]);
+    const [before, pause, after] = v.plan!.steps;
+    expect([before!.kind, after!.kind]).toEqual(["segment", "segment"]);
+    expect(pause).toMatchObject({
+      kind: "pause",
+      onTimeout: "continue",
+      step: { id: "steps.1", verb: "pause", timeoutMs: 300_000, save: "note", actor: { name: "p1", playerIndex: 1 }, display: "pause: Try the dash, then continue as p1" },
+      until: { id: "steps.1.until", verb: "wait", name: "character.near", timeoutMs: 300_000, actor: { name: "p1", playerIndex: 1 } },
+    });
+    expect(v.plan!.allSteps.map((x) => x.id)).toEqual(["steps.0", "steps.1", "steps.2"]);
+    expect(describePlan(v.plan!).join("\n")).toContain("pause: steps.1");
+  });
+  it("pause misuse", () => {
+    expect(errorsOf(s([{ pause: "x", as: "p4" }])).join()).toMatch(/unknown actor "p4"/);
+    expect(errorsOf(s([{ pause: "x", on: "client" }])).join()).toMatch(/unknown key "on" \(pause steps accept only/);
+    expect(errorsOf(s([{ pause: "x", until: { wait: "5s" } }])).join()).toMatch(/until needs a condition/);
+    expect(errorsOf(s([{ pause: "x", until: { wait: "character.alive", timeout: "5s" } }])).join()).toMatch(/timeout is not allowed inside until/);
+    expect(errorsOf(s([{ pause: "x", do: "character.jump" }])).join()).toMatch(/more than one verb/);
+  });
   it("modifier misuse", () => {
     expect(errorsOf(s([{ do: "character.jump", within: "1s" }])).join()).toMatch(/within is only allowed on expect/);
-    expect(errorsOf(s([{ wait: "character.alive", save: "x" }])).join()).toMatch(/save is only allowed/);
     expect(errorsOf(s([{ do: "player.setTeam", on: "client", team: "Blue" }])).join()).toMatch(/cannot run on client/);
   });
   it("a hook param named like a modifier is explained, and list_actions-style lines flag it", () => {

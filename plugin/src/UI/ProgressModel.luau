@@ -203,4 +203,47 @@ function ProgressModel.budget(elapsedMs: number, timeoutMs: number?): (number, b
 	return f, f >= 0.75
 end
 
+-- Heights in the widget: the whole header, its one-line form, and what the step list needs to be of use.
+ProgressModel.HEADER_FULL = 96
+ProgressModel.HEADER_LINE = 32
+ProgressModel.LIST_MIN = 60
+ProgressModel.CARD_ROOMY = 240
+
+--- Whether a panel this high shows the pause card with its buttons right under the message (it has to scroll).
+function ProgressModel.tightCard(height: number): boolean
+	return height < ProgressModel.CARD_ROOMY
+end
+
+--- What fits into a panel whose content is `height` px high: docked next to other panels it is often only
+--- 100 px. `card` is the height of the pause card while the run waits for an answer; it comes before the rest.
+function ProgressModel.layout(height: number, card: number?)
+	local full, line = ProgressModel.HEADER_FULL, ProgressModel.HEADER_LINE
+	local below = card or ProgressModel.LIST_MIN
+	local header = if height >= full + below then "full" elseif not card or height >= line + card then "line" else "none"
+	local top = if header == "full" then full elseif header == "line" then line else 0
+	local cardHeight = if card then math.min(card, height - top) else 0
+	local listTop = if card then top + cardHeight + 8 else top
+	return { header = header, top = top, cardHeight = cardHeight, listTop = listTop }
+end
+
+-- What a person can answer to a `pause` step; `color` names an entry of Kit.C.
+ProgressModel.PAUSE_BUTTONS = {
+	{ action = "continue", label = "Continue", color = "passed" },
+	{ action = "problem", label = "Report a problem", color = "warn" },
+	{ action = "stop", label = "Stop run", color = "muted" },
+}
+
+--- Texts for a paused run (`pause` in the snapshot), and whether this window is the one to act in.
+function ProgressModel.pauseView(pause: any, mine: string?)
+	local index = type(pause.actor) == "table" and tonumber(pause.actor.playerIndex) or nil
+	local here = index == nil or mine == nil or mine == "client#" .. index
+	return {
+		title = if index == nil or (mine and here) then "YOUR TURN" else `PLAYER {index}'S TURN`,
+		message = tostring(pause.message),
+		untilText = if type(pause["until"]) == "string" then "Continues by itself on: " .. pause["until"] else "",
+		leftMs = math.max(0, (tonumber(pause.timeoutMs) or 0) - (tonumber(pause.elapsedMs) or 0)),
+		banner = mine ~= nil and here,
+	}
+end
+
 return ProgressModel

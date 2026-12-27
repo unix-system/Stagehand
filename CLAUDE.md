@@ -9,8 +9,8 @@ design; `docs/protocol.md`, `docs/spec.md` and `schema/*.json` are the contracts
 
 | Path | What | Toolchain |
 |---|---|---|
-| `packages/mcp/` | `stagehand-mcp`: MCP server (stdio) + localhost broker + engine + stores. `src/{broker,engine,spec,server,store}` | TypeScript strict, NodeNext ESM, vitest, ajv, zod |
-| `plugin/` | Studio plugin (Rojo project → `Stagehand.rbxm`). `src/{Node,Runner,Resolve,Conditions,Registry,Launcher,LogCapture}.luau`, `src/Actions/*.luau`, `src/UI/` | Luau, Rojo, Lune tests in `plugin/tests`, selene, stylua |
+| `packages/mcp/` | `stagehand-mcp`: MCP server (stdio) + Studio transports + engine + stores. Built with esbuild (`scripts/build.mjs`). `src/{broker,engine,spec,server,store}` | TypeScript strict, NodeNext ESM, vitest, ajv, zod |
+| `plugin/` | Studio plugin (Rojo project → `Stagehand.rbxm`). `src/{Node,Runner,Resolve,Conditions,Registry,Launcher,LogCapture,Headless}.luau`, `src/Actions/*.luau`, `src/UI/` | Luau, Rojo, Lune tests in `plugin/tests`, selene, stylua |
 | `hooks/` | `stagehand-hooks` Wally package: `Hooks.server{}` / `Hooks.client{}` expose game-specific `game.*` actions through a BindableFunction | Luau |
 | `packages/claude-mod/` | `stagehand-progress`: Claude Code mod (function hooks) that shows runs live in a band, a pane and the status line by polling `get_run`/`tail_run` over the session's MCP connection. Not a pnpm package | `claude plugin validate/test`, tsc against the engine-laid types |
 | `tools/` | `gen-catalog.luau` (Lune) regenerates `schema/catalog.json`; `lib/loader.luau` loads plugin modules outside Studio | Lune |
@@ -22,9 +22,9 @@ design; `docs/protocol.md`, `docs/spec.md` and `schema/*.json` are the contracts
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm -r build && pnpm -r test                     # daemon: tsc build + vitest (173 tests)
+pnpm -r build && pnpm -r test                     # daemon: tsc build + vitest (263 tests)
 pnpm --filter stagehand-mcp lint                  # tsc --noEmit
-lune run plugin/tests/run.luau                    # plugin unit tests against a stub DataModel (44)
+lune run plugin/tests/run.luau                    # plugin unit tests against a stub DataModel (105)
 lune run tools/gen-catalog.luau schema/catalog.json && git diff --exit-code schema/catalog.json
 stylua --check --config-path plugin/stylua.toml plugin hooks tools examples/place/src
 cd plugin && selene generate-roblox-std && selene . ../hooks   # needs network for the API dump
@@ -64,13 +64,21 @@ Luau tools install via GitHub release binaries (versions pinned in ci.yml); `car
   `plugin/src/Transport/{Native,Link,Peer,Framing,PluginChannel}.luau` (plugin). `PluginChannel.luau` is a copy of
   the roblox-assistant SDK; the daemon loads `rml-assistant-bridge/plugin-channels` at runtime (not a package
   dependency, so CI needs no sibling checkout). Its message layout is a contract between both sides.
+- Headless transport (`docs/protocol.md#headless-transport`): `packages/mcp/src/broker/studiomcp/*` injects
+  `dist/headless.luau`, which `scripts/plugin-bundle.mjs` packs from `plugin/src`. Rebuild the daemon after a plugin
+  change, or headless Studios keep running the old node. A headless Studio has no plugins, widgets or second player.
+- The daemon is lazy: it opens no port or pipe before a tool calls `ensureStudio`/`useStudio` (`daemon.ts`). A new tool
+  that needs Studio must call one of them.
+- A plugin cannot show or dock its panel in a test DataModel; `broker/native/panels.ts` does it from outside. The bridge's
+  `dock` with `area` fails in current Studio builds, so it uses `show` and then `tabify`.
+- VirtualInput does not reach CoreGui, so tests cannot click the pause banner.
 - Lune `task.spawn` runs synchronously: any `coroutine.yield` waiter must tolerate its wake-up arriving before
   it yields (see `Hub:request`, `Peer:_roundTrip`).
 - `stylua` run over a CRLF checkout rewrites every file's line endings (`git diff --ignore-cr-at-eol` shows the real diff).
 
-- Nothing has been verified inside real Roblox Studio yet. `docs/architecture.md` ends with the Phase 0
-  spike checklist (plugin loading in client DataModels, `GetTestArgs` from plugin context, localhost HTTP
-  permission prompt, VirtualInput, `EndTest` teardown). If a Studio API misbehaves, start in
+- CI never runs real Studio. The native transport, the headless transport and the automatic test panel were tried in
+  Studio by hand; `docs/architecture.md` ends with the Phase 0 spike checklist (plugin loading in client DataModels,
+  `GetTestArgs` from plugin context, localhost HTTP permission prompt, VirtualInput, `EndTest` teardown). If a Studio API misbehaves, start in
   `plugin/src/Launcher.luau` and `plugin/src/Actions/Input.luau`.
 - `selene generate-roblox-std` needs network access to the Roblox API dump; in sandboxes without it, rely on CI.
 - Nodes that re-attach with the id of an already-ended session attach as orphans with no session id

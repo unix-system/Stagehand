@@ -12,6 +12,9 @@ export interface HealthExtras {
   activeRun: unknown;
   /** Native route id of this daemon; lets the plugin skip an HTTP port whose daemon it already reaches natively. */
   route?: string | null;
+  /** Project folder, and how long ago a tool last needed Studio: tells several daemons apart. */
+  root?: string;
+  idleMs?: number;
 }
 
 export interface BrokerServerOptions {
@@ -19,7 +22,16 @@ export interface BrokerServerOptions {
   host?: string;
   port: number;
   health?: () => HealthExtras;
+  /** Another daemon found no free port: may this one give up its own? The listener closes when it returns true. */
+  onYield?: () => boolean;
   log?: (msg: string) => void;
+}
+
+/** What a port of the range answered to `/v1/health`. */
+export interface PortHolder {
+  port: number;
+  /** null: something that is not a Stagehand daemon, or one that did not answer. */
+  health: { pid?: number; root?: string; idleMs?: number; uptimeMs?: number; sessions?: unknown[]; activeRun?: unknown } | null;
 }
 
 export class BrokerServer {
@@ -35,11 +47,32 @@ export class BrokerServer {
     this.port = opts.port;
   }
 
+  get listening(): boolean {
+    return this.server !== null;
+  }
+
   /**
    * Bind the first free port in [port, port + PORT_RANGE) so several daemons (one per MCP client) can run
-   * at once; the plugin scans the same range. Port 0 means "any free port" (tests).
+   * at once; the plugin scans the same range. When all are taken, daemons that nobody is using are asked to
+   * give theirs up. Port 0 means "any free port" (tests).
    */
   async listen(): Promise<number> {
+    if (this.server) return this.port;
+    const host = this.opts.host ?? "127.0.0.1";
+    const candidates = this.opts.port === 0 ? [0] : Array.from({ length: PORT_RANGE }, (_, i) => this.opts.port + i);
+    const server = this.createServer();
+    if (!(await this.bindFirst(server, host, candidates))) {
+      const freed = await this.askForPort(host, candidates);
+      if (freed === null || !(await this.bindFirst(server, host, [freed, ...candidates]))) {
+        throw Object.assign(new Error("every port of the range is in use"), { code: "EADDRINUSE" });
+      }
+    }
+    this.server = server;
+    this.port = (server.address() as AddressInfo).port;
+    return this.port;
+  }
+
+  private createServer(): http.Server {
     const server = http.createServer((req, res) => {
       this.handle(req, res).catch((err) => {
         const e = StagehandError.from(err);
@@ -49,30 +82,57 @@ export class BrokerServer {
     server.keepAliveTimeout = 30_000;
     server.requestTimeout = 0; // long-polls
     server.headersTimeout = 60_000;
-    const host = this.opts.host ?? "127.0.0.1";
-    const candidates = this.opts.port === 0 ? [0] : Array.from({ length: PORT_RANGE }, (_, i) => this.opts.port + i);
-    let lastErr: unknown = null;
-    for (const port of candidates) {
+    return server;
+  }
+
+  private async bindFirst(server: http.Server, host: string, ports: number[]): Promise<boolean> {
+    for (const port of ports) {
       try {
         await new Promise<void>((resolve, reject) => {
-          server.once("error", reject);
-          server.listen(port, host, () => {
-            server.off("error", reject);
-            resolve();
-          });
+          const settle = (done: () => void) => {
+            server.off("error", failed);
+            server.off("listening", bound);
+            done();
+          };
+          const failed = (e: Error) => settle(() => reject(e));
+          const bound = () => settle(resolve);
+          server.once("error", failed);
+          server.once("listening", bound);
+          server.listen(port, host);
         });
-        lastErr = null;
-        break;
+        return true;
       } catch (e) {
-        lastErr = e;
-        if ((e as NodeJS.ErrnoException).code !== "EADDRINUSE") break;
-        this.opts.log?.(`port ${port} is in use; trying ${port + 1}`);
+        if ((e as NodeJS.ErrnoException).code !== "EADDRINUSE") throw e;
       }
     }
-    if (lastErr) throw lastErr;
-    this.server = server;
-    this.port = (server.address() as AddressInfo).port;
-    return this.port;
+    return false;
+  }
+
+  /** Who holds the ports of the range right now. */
+  async holders(): Promise<PortHolder[]> {
+    if (this.opts.port === 0) return [];
+    const host = this.opts.host ?? "127.0.0.1";
+    return portHolders(host, Array.from({ length: PORT_RANGE }, (_, i) => this.opts.port + i));
+  }
+
+  /** Ask idle daemons, longest idle first, to give up their port. Returns the freed port. */
+  private async askForPort(host: string, ports: number[]): Promise<number | null> {
+    const idle = (await portHolders(host, ports))
+      .filter((h) => h.health?.idleMs !== undefined)
+      .sort((a, b) => (b.health!.idleMs ?? 0) - (a.health!.idleMs ?? 0));
+    for (const h of idle) {
+      try {
+        const res = await fetch(`http://${host}:${h.port}/v1/yield`, { method: "POST", signal: AbortSignal.timeout(2_000) });
+        const body = (await res.json()) as { released?: boolean };
+        if (!body.released) continue;
+        this.opts.log?.(`port ${h.port} was given up by an idle daemon (${h.health?.root ?? "unknown project"})`);
+        await new Promise((r) => setTimeout(r, 150)); // it closes its listener after answering
+        return h.port;
+      } catch {
+        /* gone or busy: try the next one */
+      }
+    }
+    return null;
   }
 
   async close(): Promise<void> {
@@ -90,6 +150,9 @@ export class BrokerServer {
       ok: true,
       version: BROKER_VERSION,
       port: this.port,
+      pid: process.pid,
+      ...(extras.root !== undefined ? { root: extras.root } : {}),
+      ...(extras.idleMs !== undefined ? { idleMs: extras.idleMs } : {}),
       route: extras.route ?? null,
       uptimeMs: now - this.startedAt,
       nodes: this.registry.list().map((n) => ({
@@ -114,6 +177,12 @@ export class BrokerServer {
       switch (route) {
         case "GET /v1/health":
           return sendJson(res, 200, this.health());
+        case "POST /v1/yield": {
+          const released = this.opts.onYield?.() ?? false;
+          sendJson(res, 200, { released });
+          if (released) res.on("finish", () => void this.close());
+          return;
+        }
         case "POST /v1/attach":
         case "POST /v1/result":
         case "POST /v1/events": {
@@ -155,6 +224,20 @@ export class BrokerServer {
       return sendJson(res, out.status, out.data);
     }
   }
+}
+
+async function portHolders(host: string, ports: number[]): Promise<PortHolder[]> {
+  return Promise.all(
+    ports.map(async (port): Promise<PortHolder> => {
+      try {
+        const res = await fetch(`http://${host}:${port}/v1/health`, { signal: AbortSignal.timeout(1_500) });
+        const body = (await res.json()) as PortHolder["health"] & { ok?: boolean };
+        return { port, health: body?.ok ? body : null };
+      } catch {
+        return { port, health: null };
+      }
+    }),
+  );
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {

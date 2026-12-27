@@ -8,5 +8,5 @@ steps:
   - { wait: gui.visible, as: p1, target: "@p1.gui.SpawnGui.SpawnButton", timeout: 5s }
   - { do: gui.click,     as: p1, target: "@p1.gui.SpawnGui.SpawnButton" }
   - { wait: character.loaded, as: p1, timeout: 10s }
-  - { expect: character.near, as: p1, to: [40, 4, 0], radius: 15, label: "spawned on the Red SpawnLocation" }
+  - { expect: character.near, as: p1, to: [40, 4, 0], radius: 15, within: 2s, label: "spawned on the Red SpawnLocation" }
   - { expect: character.hasTool, as: p1, tool: Gun, equipped: false }

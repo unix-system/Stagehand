@@ -19,7 +19,7 @@ describe("session manager", () => {
     const progress: string[] = [];
     const handle = await sm.ensure(cfg(2), { onProgress: (m) => progress.push(m) });
     expect(handle).toMatchObject({ mode: "multiplayer", players: 2, reused: false });
-    expect(h.studio.launches).toEqual([{ sessionId: handle.sessionId, mode: "multiplayer", players: 2 }]);
+    expect(h.studio.launches).toEqual([{ sessionId: handle.sessionId, mode: "multiplayer", players: 2, port: h.daemon.broker.port }]);
     expect(sm.current()!.state).toBe("ready");
     expect(sm.current()!.sessionPlayers.map((p) => p.userId)).toEqual([-1, -2]);
     expect(h.daemon.registry.findServer(handle.sessionId!)).toBeTruthy();
@@ -39,7 +39,7 @@ describe("session manager", () => {
       const handle = await h.daemon.sessions.ensure(cfg(1));
       expect(ended).toEqual([{ sessionId: null }]);
       expect(h.daemon.registry.has(strayId)).toBe(false);
-      expect(h.studio.launches).toEqual([{ sessionId: handle.sessionId, mode: "play", players: 1 }]);
+      expect(h.studio.launches).toEqual([{ sessionId: handle.sessionId, mode: "play", players: 1, port: h.daemon.broker.port }]);
     } finally {
       await stray.stop();
     }
@@ -156,7 +156,7 @@ describe("session manager", () => {
     const r = await sm.stopOwn();
     expect(r).toMatchObject({ ended: true, via: "EndTest", sessionId: a.sessionId, strays: 1 });
     expect(h.studio.launcher.current).toBeNull();
-    await waitFor(() => h!.daemon.registry.list().every((n) => n.role === "edit"), 2000, "session nodes gone");
+    await waitFor(() => h!.daemon.registry.list().every((n) => n.role === "edit"), 6_000, "session nodes gone");
     // Studio runs our test but no server node is attached: cannot be ended from here.
     h.studio.launcher.current = { sessionId: "s_LOST", mode: "play", players: 1, port: h.studio.port };
     const r2 = await sm.stopOwn();

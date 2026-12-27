@@ -7,7 +7,8 @@
 	for nodes that cannot read GetTestArgs), then in a new thread call ExecuteRunModeAsync /
 	ExecutePlayModeAsync / ExecuteMultiplayerTestAsync(players, args) with
 	args = { stagehand = { sessionId, port, route, mode, players } }, where port (HTTP) or route (native) names
-	the daemon whose edit node received the command, so the session's nodes attach to that daemon only. The
+	the daemon whose edit node received the command, so the session's nodes attach to that daemon only. A native
+	daemon also sends the port of its HTTP broker, if it has one open, for nodes that cannot reach the route. The
 	native hub validates every runtime attach against this pending launch (Transport/Native).
 	Execute*Async yields until EndTest; the settings are cleared afterwards.
 
@@ -61,7 +62,7 @@ end
 function Launcher:launch(params: { [string]: any }, owner: { [string]: any }): any
 	local sessionId, mode = params.sessionId, params.mode
 	local players = tonumber(params.players) or 0
-	local port, route = owner.port, owner.route
+	local port, route = owner.port or tonumber(params.port), owner.route
 	-- how the launching daemon is named in messages
 	local who = if route then "route " .. tostring(route) else "port " .. tostring(port)
 	if type(sessionId) ~= "string" or sessionId == "" then
