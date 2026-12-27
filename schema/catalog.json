@@ -1533,7 +1533,7 @@
         "client"
       ],
       "default": "server",
-      "summary": "No error-level Output captured since run start.",
+      "summary": "No script error captured in the Output since run start (failOnError: any counts every error).",
       "actor": "none",
       "params": {
         "type": "object",

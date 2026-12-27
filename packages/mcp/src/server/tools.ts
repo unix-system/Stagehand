@@ -318,7 +318,7 @@ export function registerTools(server: McpServer, d: Daemon): void {
     {
       title: "Run ad-hoc steps",
       description:
-        'Run unsaved steps in Studio right away (launches or reuses a test session) and return a pass/fail report with expected/actual for failures. steps is a YAML/JSON list of steps (or a whole playtest document; the other arguments are merged over it), e.g. "- { do: player.setTeam, as: p1, team: Blue }\\n- { expect: player.onTeam, as: p1, team: Blue }". Set session.players (0 = Run mode, 1 = Play, 2-8 = multiplayer); with no mode/players the live session is used as it is. Steps given as a list never respawn players of a reused session unless session.reset says so. Streams step progress when the client sends a progressToken; waits up to 90s by default, then returns the partial report. A pause step makes the call return early with what the user has to do.',
+        'Run unsaved steps in Studio right away (launches or reuses a test session) and return a pass/fail report with expected/actual for failures. steps is a YAML/JSON list of steps (or a whole playtest document; the other arguments are merged over it), e.g. "- { do: player.setTeam, as: p1, team: Blue }\\n- { expect: player.onTeam, as: p1, team: Blue }". Set session.players (0 = Run mode, 1 = Play, 2-8 = multiplayer); with no mode/players the live session is used as it is. Steps given as a list never respawn players of a reused session unless session.reset says so. Streams step progress when the client sends a progressToken; waits up to 90s by default, then returns the partial report. Put `- note: "<what the next steps test, in plain English>"` above a group of steps to show it in Studio while they run. A pause step makes the call return early with what the user has to do.',
       inputSchema: {
         steps: z.union([z.string(), z.array(z.record(z.string(), z.unknown()))]).describe("Steps as YAML/JSON text or array"),
         session: sessionSchema.optional(),
@@ -327,7 +327,10 @@ export function registerTools(server: McpServer, d: Daemon): void {
         setup: z.array(z.record(z.string(), z.unknown())).optional(),
         teardown: z.array(z.record(z.string(), z.unknown())).optional(),
         timeout: duration.optional().describe("Whole-run budget (default 60s)"),
-        failOnError: z.boolean().optional().describe("Fail the active step on any error-level Output (default true)"),
+        failOnError: z
+          .union([z.boolean(), z.literal("any")])
+          .optional()
+          .describe('Which errors in the Output fail the active step. true (default): errors of scripts; asset, engine and plugin errors are ignored. "any": every error. false: none'),
         ignoreErrors: z.array(z.string().min(1)).optional().describe("Lua patterns of known error logs that neither fail steps nor count in log.noErrors"),
         name: z.string().optional().describe("Run name for the report (default adhoc)"),
         place: placeArg.optional(),

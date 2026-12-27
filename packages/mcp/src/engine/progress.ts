@@ -20,19 +20,22 @@ export function pushProgress(run: Run, registry: NodeRegistry, intervalMs = PROG
     const now = Date.now();
     const steps = run.stepRecords().map((r) => ({
       id: r.id,
-      display: r.label ?? r.display,
+      display: r.title,
       target: r.target,
+      ...(r.player !== undefined ? { player: r.player } : {}),
       status: r.status,
       verb: r.verb,
       soft: r.soft,
       timeoutMs: r.timeoutMs,
+      ...(r.note !== undefined ? { note: r.note } : {}),
+      ...(r.waitMs !== undefined ? { waitMs: r.waitMs, ...(r.label !== null ? { waitLabel: r.label } : {}) } : {}),
       ...(r.reason ? { reason: r.reason } : {}),
       // The widget counts on from elapsedMs with its own clock, so no clock sync is needed.
       ...(r.status === "running" && r.startedAt != null ? { elapsedMs: now - r.startedAt } : {}),
       ...(r.durationMs != null ? { durationMs: r.durationMs } : {}),
     }));
     const pause = run.paused();
-    const snapshot = { runId: run.id, name: run.name, status: run.status, total: run.totalSteps, finished: run.finishedSteps, steps, ...(pause ? { pause } : {}) };
+    const snapshot = { runId: run.id, name: run.name, status: run.status, elapsedMs: run.elapsedMs(), total: run.totalSteps, finished: run.finishedSteps, steps, ...(pause ? { pause } : {}) };
     for (const n of targets) registry.send(n.nodeId, "progress", snapshot, { timeoutMs: 5_000 }).catch(() => {});
     if (pause) timer = setTimeout(send, PAUSED_INTERVAL_MS);
   };

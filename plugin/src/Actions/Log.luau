@@ -23,6 +23,26 @@ local function logSignals(ctx)
 	return if capture then { capture.added } else {}
 end
 
+--- The daemon's rule for errors (failOnError, ignoreErrors), for a condition that runs on the node.
+local function countsAsError(ctx, e): boolean
+	if e.level ~= "error" then
+		return false
+	end
+	if e.origin ~= nil and e.origin ~= "script" and ctx.failOnError ~= "any" then
+		return false
+	end
+	for _, pattern in ipairs(ctx.ignoreErrors or {}) do
+		local ok, m = pcall(string.match, e.message, pattern)
+		if not ok then
+			m = e.message:find(pattern, 1, true)
+		end
+		if m ~= nil then
+			return false
+		end
+	end
+	return true
+end
+
 return {
 	entries = {
 		Meta.define({
@@ -58,14 +78,14 @@ return {
 			kind = "condition",
 			contexts = ALL,
 			default = "server",
-			summary = "No error-level Output captured since run start.",
+			summary = "No script error captured in the Output since run start (failOnError: any counts every error).",
 			actor = "none",
 			params = S.params({ { "scope", S.enum({ "all", "node" }, "all", SCOPE_DESC) } }, {}),
 		}, {
 			run = function(ctx, _p)
 				local errs = {}
 				for _, e in ipairs(entries(ctx)) do
-					if e.level == "error" then
+					if countsAsError(ctx, e) then
 						table.insert(errs, e.message)
 					end
 				end

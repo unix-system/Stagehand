@@ -6,11 +6,15 @@ export type RunStatus = 'queued' | 'running' | 'passed' | 'failed' | 'cancelled'
 
 export type StepView = {
   id: string
-  /** `label ?? display` from the daemon's StepRecord. */
+  /** `label ?? title ?? display` from the daemon's StepRecord. */
   label: string
+  /** The `note` of the section the step is in: what it tests, in plain English. */
+  note: string | null
+  /** Length of a timed wait (0 when only the run knows it); null for other steps. */
+  waitMs: number | null
   /** Raw target (`server`, `client#2`, `edit`, `daemon`). */
   target: string
-  /** Display tag (`SERVER`, `P2`, `EDIT`, `DAEMON`). */
+  /** Who the step is about: the player (`P2`), else where it runs (`SERVER`, `EDIT`, `DAEMON`). */
   tag: string
   verb: string
   status: StepStatus

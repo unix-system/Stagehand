@@ -48,7 +48,7 @@ export class ProgressSink {
       const progress = opts.total !== undefined ? (opts.base ?? 0) + frac : run.finishedSteps;
       const total = opts.total ?? run.totalSteps;
       this.report(progress, total, prefix + msg);
-      const level = ev.type === "log" ? (ev.level === "error" ? "error" : ev.level === "warn" ? "warning" : "info") : ev.type === "step.failed" ? "error" : "info";
+      const level = ev.type === "log" ? (ev.level === "error" && !ev.ignored ? "error" : ev.level !== "info" ? "warning" : "info") : ev.type === "step.failed" ? "error" : "info";
       if (ev.type !== "step.started") this.log(level, prefix + msg);
     });
   }
@@ -82,7 +82,7 @@ export function describeEvent(ev: RunEvent): string | null {
     case "run.resumed":
       return `${id} ${String(ev.action)} by ${String(ev.by)}${ev.note ? `: ${String(ev.note)}` : ""}`;
     case "log":
-      return `[${String(ev.role)}] ${String(ev.level)}: ${String(ev.message)}`;
+      return `[${String(ev.role)}] ${String(ev.level)}${ev.ignored ? " (ignored)" : ""}: ${String(ev.message)}`;
     case "run.finished":
       return `run finished: ${String(ev.status).toUpperCase()}`;
     case "validation.failed":

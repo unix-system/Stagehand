@@ -80,7 +80,7 @@ session:
   reuse: true                          # keep the Studio session alive between runs (default true)
   reset: respawn                       # respawn | hook | none — what to do before a run in a reused session
 timeout: 60s                           # whole-run budget
-failOnError: true                      # any Output error on any node fails the active step
+failOnError: true                      # true: script errors on any node fail the active step; any: all errors
 actors:                                # optional; p1..pN auto-defined from players
   p1: { player: 1 }
 vars:
@@ -149,7 +149,8 @@ RemoteEvents to cross the boundary; the engine routes.
    banner (`pause.response`), from the agent (`resume_run`), or from its `until` condition.
 5. **Failure** — a failing step cancels in-flight segments on all nodes, runs `teardown`, and the run
    finishes `failed` with `{ step, reason, expected, actual, node, logsAround }`. Output errors captured via
-   `LogService.MessageOut` on every node are attributed to the active step.
+   `LogService.MessageOut` on every node are attributed to the active step. The node compares them with
+   `ScriptContext.Error` to find their origin. By default, only script errors can fail a step.
 6. **Report** (`engine/reporter.ts`): NDJSON event log + final JSON + Markdown summary stored under
    `.stagehand/runs/<timestamp>-<name>/`. During the MCP call, events surface as `notifications/progress`
    and `logging` messages so the agent sees steps as they pass.
@@ -250,7 +251,7 @@ Stagehand/
   plugin/                       # Rojo project → Stagehand.rbxm
     default.project.json  wally.toml  selene.toml  stylua.toml
     src/init.server.luau        # detect DataModel kind, start node (+UI in edit)
-    src/{Node,Runner,Resolve,Conditions,Registry,Launcher,LogCapture}.luau
+    src/{Node,Runner,Resolve,Conditions,Registry,Launcher,LogCapture,LogOrigin}.luau
     src/Headless.luau           # entry of the node injected into a headless Studio
     src/Transport/{Http,Remote,Native,Link,Peer,Mailbox}.luau
     src/Actions/{Session,Player,Character,Input,Gui,Remote,Instance,Log,GameHooks,Lua}.luau

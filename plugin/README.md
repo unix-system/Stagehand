@@ -63,7 +63,8 @@ into every session it launches.
 | `src/Runner.luau` | segment execution: timeouts, `within`, `soft`, `save`, `if`, cancel |
 | `src/Resolve.luau`, `src/Conditions.luau` | selectors + value coercion; comparisons + signal-first waits |
 | `src/Registry.luau`, `src/Actions/*` | catalog entries (`meta` + `run`), live `game.*` hooks |
-| `src/Launcher.luau`, `src/LogCapture.luau`, `src/UI/Dock.luau` | sessions, Output capture, dock |
+| `src/Launcher.luau`, `src/UI/Dock.luau` | sessions, dock |
+| `src/LogCapture.luau`, `src/LogOrigin.luau` | Output capture; which errors come from a script, a plugin, or the engine |
 
 Actions modules declare metas with the pure helpers in `src/Meta.luau` and only touch Roblox APIs
 inside `run`, so `tools/gen-catalog.luau` and the tests load them under Lune.

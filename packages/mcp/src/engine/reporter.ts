@@ -76,7 +76,8 @@ export function renderMarkdown(r: RunResult | PartialRunResult, opts: { partial?
   lines.push(
     `- Steps: ${r.counts.passed} passed, ${r.counts.failed} failed, ${r.counts.skipped} skipped${r.counts.cancelled ? `, ${r.counts.cancelled} cancelled` : ""}${opts.partial ? `, ${r.counts.pending} pending` : ""}`,
   );
-  lines.push(`- Logs: ${r.logCounts.error} error(s), ${r.logCounts.warn} warning(s)`);
+  const ignored = r.logCounts.ignored ? ` (${r.logCounts.ignored} ignored: not from a script, or in ignoreErrors)` : "";
+  lines.push(`- Logs: ${r.logCounts.error} error(s)${ignored}, ${r.logCounts.warn} warning(s)`);
   const paused = "paused" in r ? r.paused : null;
   if (paused) {
     lines.push("", "## Paused", "", `\`${paused.stepId}\` waits for the person at Studio${paused.actor ? ` (${paused.actor.name})` : ""} (${formatDuration(paused.elapsedMs)} of ${formatDuration(paused.timeoutMs)}):`, "", `> ${paused.message.replace(/\n/g, "\n> ")}`);
@@ -90,6 +91,7 @@ export function renderMarkdown(r: RunResult | PartialRunResult, opts: { partial?
     const f = r.failure;
     lines.push("", "## Failure", "");
     if (f.step) lines.push(`Step \`${f.step}\`: ${f.display ?? ""}${f.node ? ` (node ${f.node})` : ""}`, "");
+    if (f.note) lines.push(`**While testing:** ${f.note}`, "");
     lines.push(`**Reason:** ${f.reason}`);
     if (f.hint) lines.push("", `**Hint:** ${f.hint}`);
     // Actions have no expected/actual; the plugin sends null for them, which is not worth a block.
@@ -97,7 +99,7 @@ export function renderMarkdown(r: RunResult | PartialRunResult, opts: { partial?
     if (f.actual != null) lines.push("", "Actual:", json(f.actual));
     if (f.logsAround.length) {
       lines.push("", "Logs around the failure:", "", "```");
-      for (const l of f.logsAround) lines.push(`[${l.level}] ${l.role}${l.stepId ? ` ${l.stepId}` : ""}: ${l.message}`);
+      for (const l of f.logsAround) lines.push(`[${l.level}${l.ignored ? ", ignored" : ""}] ${l.role}${l.stepId ? ` ${l.stepId}` : ""}: ${l.message}`);
       lines.push("```");
     }
   }
@@ -112,7 +114,12 @@ export function renderMarkdown(r: RunResult | PartialRunResult, opts: { partial?
       tail--;
     }
     const shown = tail < r.steps.length - 1 ? r.steps.slice(0, tail) : r.steps;
-    for (const s of shown) lines.push(stepRow(s));
+    let note: string | undefined;
+    for (const s of shown) {
+      if (s.note !== note && s.note) lines.push(`| | **${cell(s.note)}** | | | |`);
+      note = s.note;
+      lines.push(stepRow(s));
+    }
     const rest = r.steps.slice(shown.length);
     if (rest.length) {
       const first = rest[0]!;

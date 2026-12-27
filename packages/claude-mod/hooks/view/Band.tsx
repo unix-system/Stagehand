@@ -3,8 +3,8 @@
 import type { Elements, RenderElement } from 'claude-code'
 
 import type { LiveRun } from '../../types'
-import { RUN_GLYPH, STEP_GLYPH, bar, budget, elapsedText, fmtSeconds, isTerminal, statusColor, truncate } from '../format'
-import { lastFinishedStep, runningStep } from '../parse'
+import { RUN_GLYPH, STEP_GLYPH, bar, budget, elapsedText, fmtSeconds, isTerminal, statusColor, truncate, waitText } from '../format'
+import { currentNote, lastFinishedStep, runningStep } from '../parse'
 
 /** The three elements every surface draws; the union of tables collapses to this. */
 export type Els = Pick<Elements['terminal'], 'Box' | 'Text' | 'Button'>
@@ -78,6 +78,7 @@ export function renderBand(els: Els, live: LiveRun, width: number): RenderElemen
 
   const running = runningStep(live)
   const last = lastFinishedStep(live)
+  const note = currentNote(live)
   const counter = `${live.finished}/${live.total}`
   const suite = live.suite ? `test ${live.suite.seen}${live.suite.total ? `/${live.suite.total}` : ''} · ` : ''
   const head = `${glyph} ${suite}${live.name}`
@@ -88,7 +89,7 @@ export function renderBand(els: Els, live: LiveRun, width: number): RenderElemen
     const el = running.elapsedMs ?? 0
     const b = budget(el, running.timeoutMs)
     warn = b.warn
-    right = `${running.tag} · ${running.label}  ${elapsedText(el, running.timeoutMs)}`
+    right = running.waitMs !== null ? waitText(running) : `${running.tag} · ${running.label}  ${elapsedText(el, running.timeoutMs)}`
   } else if (live.status === 'queued') {
     right = live.launchMessage ?? 'queued'
   }
@@ -117,8 +118,8 @@ export function renderBand(els: Els, live: LiveRun, width: number): RenderElemen
         </Box>
       </Box>
       <Box flexDirection="row" justifyContent="space-between">
-        <Text dimColor wrap="truncate-end">
-          {last ? lastLine(last) : live.launchMessage ? `  ${live.launchMessage}` : '  waiting for the first step'}
+        <Text dimColor={note === null || last?.status === 'failed'} wrap="truncate-end">
+          {note !== null && last?.status !== 'failed' ? `  testing: ${note}` : last ? lastLine(last) : live.launchMessage ? `  ${live.launchMessage}` : '  waiting for the first step'}
         </Text>
         <Text dimColor>/stagehand</Text>
       </Box>

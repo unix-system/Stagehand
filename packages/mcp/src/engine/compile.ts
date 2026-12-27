@@ -5,7 +5,7 @@ import { ALL_MODIFIERS, COMMON_MODIFIERS } from "../spec/modifiers.js";
 import { formatPath, type PathPart } from "../spec/schema.js";
 import { suggest } from "../spec/suggest.js";
 import type { Diagnostic, PlaytestSpec, SessionSpec, Step } from "../spec/types.js";
-import { collectVarRefs, isDurationString, parseDuration, substituteVars, varRefName } from "../spec/values.js";
+import { collectVarRefs, formatDuration, isDurationString, parseDuration, substituteVars, varRefName } from "../spec/values.js";
 import {
   type NodeTarget,
   type NormalizedSession,
@@ -43,9 +43,13 @@ export interface CompileResult {
 type Atom = { kind: "atom"; step: PlanStep };
 type Item = Atom | PlanNode;
 
+/** From this many steps on, a test without notes gets a warning. */
+const NOTE_ADVICE_STEPS = 25;
+
 interface Inherited {
   as: string | null;
   soft: boolean;
+  note: string | null;
 }
 
 const MODIFIERS: Record<"do" | "wait" | "expect", Set<string>> = {
@@ -118,7 +122,7 @@ class Compiler {
     }
     const phases: Record<Phase, PlanNode[]> = { setup: [], steps: [], teardown: [] };
     for (const phase of ["setup", "steps", "teardown"] as const) {
-      phases[phase] = merge(this.expandList(this.spec[phase] ?? [], phase, phase, [phase], { as: null, soft: false }));
+      phases[phase] = merge(this.expandList(this.spec[phase] ?? [], phase, phase, [phase], { as: null, soft: false, note: null }));
     }
     let seg = 0;
     const number = (nodes: PlanNode[]) => {
@@ -131,6 +135,9 @@ class Compiler {
     number(phases.setup);
     number(phases.steps);
     number(phases.teardown);
+    const main = this.allSteps.filter((s) => s.phase === "steps");
+    if (main.length >= NOTE_ADVICE_STEPS && !main.some((s) => s.note !== null))
+      this.warn(["steps"], `${main.length} steps without a note: add \`- note: "<what the next steps test>"\` above each part, so the person at Studio can follow the test`);
     const errors = dedupe(this.errors);
     const warnings = dedupe(this.warnings);
     if (errors.length) return { plan: null, errors, warnings };
@@ -165,7 +172,14 @@ class Compiler {
 
   private expandList(steps: Step[], phase: Phase, idBase: string, parts: PathPart[], inh: Inherited): Item[] {
     const out: Item[] = [];
-    steps.forEach((s, i) => out.push(...this.expandStep(s, phase, `${idBase}.${i}`, [...parts, i], inh)));
+    let { note } = inh;
+    steps.forEach((s, i) => {
+      if ("note" in s) {
+        const next = steps[i + 1];
+        if (!next || "note" in next) this.warn([...parts, i], "this note has no steps after it, so it is never shown");
+        note = String(s.note);
+      } else out.push(...this.expandStep(s, phase, `${idBase}.${i}`, [...parts, i], { ...inh, note }));
+    });
     return out;
   }
 
@@ -173,6 +187,10 @@ class Compiler {
     const ifVar = this.ifVar(s, parts);
     const soft = inh.soft || s.soft === true;
     const label = typeof s.label === "string" ? s.label : null;
+    if ("note" in s) {
+      this.err(parts, "a note needs steps after it in the same list; write this branch as a list");
+      return [];
+    }
     if ("parallel" in s) {
       const branches = (s.parallel as unknown[]).map((b, bi) => {
         const list = (Array.isArray(b) ? b : [b]) as Step[];
@@ -206,7 +224,7 @@ class Compiler {
           this.err([...parts, "each", "actors"], this.unknownActor(a));
           continue;
         }
-        items.push(...this.expandList(each.steps, phase, `${id}.each.${a}`, [...parts, "each", "steps"], { as: a, soft }));
+        items.push(...this.expandList(each.steps, phase, `${id}.each.${a}`, [...parts, "each", "steps"], { as: a, soft, note: inh.note }));
       }
       if (ifVar) return [{ kind: "group", stepId: id, label, soft, ifVar, children: merge(items) }];
       return items;
@@ -233,7 +251,7 @@ class Compiler {
       }
       const steps = (Object.keys(useVars).length ? substituteVars(frag, useVars) : frag) as Step[];
       this.useStack.push(name);
-      const items = this.expandList(steps, phase, `${id}.use.${name}`, [...parts, "use"], { as: asName, soft });
+      const items = this.expandList(steps, phase, `${id}.use.${name}`, [...parts, "use"], { as: asName, soft, note: inh.note });
       this.useStack.pop();
       if (ifVar) return [{ kind: "group", stepId: id, label, soft, ifVar, children: merge(items) }];
       return items;
@@ -279,7 +297,7 @@ class Compiler {
         this.err([...parts, "until", "wait"], "until needs a condition; to continue after a fixed time use timeout with onTimeout: continue");
         return [];
       }
-      until = this.compileAtom({ ...u, timeout: `${timeoutMs}ms` }, phase, `${id}.until`, [...parts, "until"], { as: asName, soft: false }, null, false, null);
+      until = this.compileAtom({ ...u, timeout: `${timeoutMs}ms` }, phase, `${id}.until`, [...parts, "until"], { ...inh, as: asName, soft: false }, null, false, null);
       if (!until) return [];
     }
     const message = String(s.pause);
@@ -301,6 +319,9 @@ class Compiler {
       ifVar,
       daemon: true,
       display: label ?? `pause: ${collapseCode(message, 80)}${actor ? ` as ${actor.name}` : ""}`,
+      player: playerIndex ?? null,
+      note: inh.note,
+      waitMs: null,
     };
     this.allSteps.push(step);
     return [{ kind: "pause", step, until, onTimeout: s.onTimeout === "continue" ? "continue" : "fail", ifVar }];
@@ -501,9 +522,12 @@ class Compiler {
     }
 
     // session.wait sleeps by design: budget its duration (plus slack) unless a timeout is given.
-    if (name === "session.wait" && s.timeout === undefined) {
+    let waitMs: number | null = null;
+    if (name === "session.wait") {
+      waitMs = 0;
       try {
-        timeoutMs = Math.max(DEFAULT_STEP_TIMEOUT_MS, parseDuration(params.duration as string | number) + 2_000);
+        waitMs = parseDuration(params.duration as string | number);
+        if (s.timeout === undefined) timeoutMs = Math.max(DEFAULT_STEP_TIMEOUT_MS, waitMs + 2_000);
       } catch {
         /* $var or invalid: param validation reports it */
       }
@@ -527,7 +551,9 @@ class Compiler {
       label ??
       (isLua
         ? `${verb === "lua" ? "lua" : `${verb} lua`}: ${collapseCode(String(params.code ?? ""))}${suffix}`
-        : `${verb} ${name}${suffix}`);
+        : waitMs
+          ? `wait ${formatDuration(waitMs)}`
+          : `${verb} ${name}${suffix}`);
     const step: PlanStep = {
       id,
       verb,
@@ -545,6 +571,9 @@ class Compiler {
       ifVar,
       daemon,
       display,
+      player: actor && (asName || entry.actor === "required" || context === "client") ? actor.playerIndex : null,
+      note: inh.note,
+      waitMs,
     };
     return step;
   }

@@ -16,8 +16,8 @@ It then validates action names, condition names, and parameters against `schema/
 | `session.reuse` | boolean | `true` | keep the Studio session alive between runs |
 | `session.reset` | `respawn \| hook \| none` | `respawn` | applied before a run in a reused session |
 | `timeout` | duration | `60s` | time limit for the full run (setup + steps + teardown) |
-| `failOnError` | boolean | `true` | any `error`-level Output on any node fails the active step |
-| `ignoreErrors` | list of Lua patterns | `[]` | `error` logs that match a pattern do not fail steps and do not count in `log.noErrors`. Use it for known asset errors and keep `failOnError` on |
+| `failOnError` | `true \| any \| false` | `true` | which errors in the Output of a node fail the active step (see [Errors in the Output](#errors-in-the-output)) |
+| `ignoreErrors` | list of Lua patterns | `[]` | errors that match a pattern do not fail steps and do not count in `log.noErrors`. Use it for known script errors and keep `failOnError` on |
 | `actors` | map name → `{ player: 1..8 }` | `p1..pN` | extra aliases; `p1..pN` always exist |
 | `vars` | map name → value | `{}` | referenced as `$name` |
 | `fragments` | map name → step[] | `{}` | named step lists for `use:` steps; take priority over shared fragments of the same name (see [Fragments](#fragments)) |
@@ -38,6 +38,22 @@ If `mode` is omitted: 0 → `run`, 1 → `play`, ≥2 → `multiplayer`.
 `reset: respawn` = `Player:LoadCharacter()` for every actor + clear captured logs; `hook` = call `game.reset`;
 `none` = nothing.
 
+### Errors in the Output
+
+| `failOnError` | Errors that fail the active step |
+|---|---|
+| `true` (default) | errors that a script of the game or a `lua` step caused, on any node |
+| `any` | all errors on any node, including errors of assets, the engine, and plugins |
+| `false` | none |
+
+By default, Stagehand ignores errors that no script of the game caused.
+Examples are a sound that does not load, a failed texture upload, and an error in a different plugin.
+The report counts ignored errors, and the events of the run show them with `ignored: true`.
+Set `failOnError: any` to find such errors, for example missing asset permissions.
+
+`log.noErrors` counts the same errors. With `failOnError: false`, it counts script errors.
+`TestService:Error` and `Logger:Error` in a script are script errors. Warnings never fail a step.
+
 ## Steps
 
 Each step is a map with exactly one verb key and optional modifiers.
@@ -52,6 +68,7 @@ For `do`, `wait`, and `expect`, other keys are parameters of the named action or
 | `pause` | text for the user | wait until the user at Studio continues; see [Pauses](#pause) |
 | `parallel` | array of branches; a branch is a step list or a single step | branches run at the same time, then join; the first non-soft failure cancels the others |
 | `each` | `{ actors: [names] \| "all", steps: [...] }` | run `steps` once per actor with `as` bound (sequentially, in listed order) |
+| `note` | text for the user | not a step: says what the next steps test; see [Notes](#notes) |
 | `use` | fragment name | Insert a named step list (`fragments:` in this file, else `playtests/_shared/<name>.fragment.yaml`); modifiers: `as` (actor for steps that name none), `vars` (map substituted into the fragment's steps), `soft`, `label`, `if` |
 
 Use the condition form for Lua conditions: `{ wait: lua, code: "return workspace:GetAttribute('Ready')" }` or `{ expect: lua, code: "…" }`.
@@ -77,6 +94,27 @@ The report shows Lua return values and non-nil action return values, including w
 Use `save` to store the value for later `$name` references.
 
 Stagehand does not replace `$name` inside Lua code. Read a variable as `vars.name`. Validation gives a warning for this error.
+
+### Notes {#notes}
+
+A `note` says in plain English what the next steps test. It is for the person who watches the test in Studio.
+
+```yaml
+steps:
+  - note: A gun makes a Blue player hostile
+  - { do: character.equipTool, as: p1, tool: Gun }
+  - { expect: instance.hasTag, target: "@p1.character", tag: Hostile, within: 2s }
+  - note: The player is peaceful again without the gun
+  - { do: character.unequip, as: p1 }
+```
+
+- A note is an item of the step list and has no other keys. Its text has 1 to 200 characters.
+  To give a hook a parameter with the name `note`, put it under `with`.
+- It covers the steps below it in the same list, until the next note. Steps inside `parallel`, `each`, and `use` get it too.
+- A list inside `parallel`, `each`, or a fragment can have its own notes.
+- A note does not run and does not count as a step. It does use a number in step IDs: the step below the first note is `steps.1`.
+- The **Stagehand Progress** panel shows the note of the active step in a card at the top. Reports show it as a heading.
+- Validation gives a warning for a test with 25 or more steps and no notes.
 
 ### Pauses {#pause}
 

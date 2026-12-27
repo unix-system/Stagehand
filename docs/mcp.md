@@ -75,7 +75,7 @@ Set the root with `--root`. The default is the daemon's working directory.
 ## Live progress in Claude Code
 
 The `stagehand-progress` Claude Code mod shows test progress above the prompt and in a `/stagehand` pane.
-It shows the active step, time limit, logs, results, and a Cancel button. It sends a notification when the run ends or waits for you.
+It shows the current [note](spec.md#notes), the active step, time limit, logs, results, and a Cancel button. It sends a notification when the run ends or waits for you.
 The mod uses `get_run` and `tail_run` through the session's MCP connection.
 Load it with `claude --plugin-dir packages/claude-mod`.
 See the [mod README](https://github.com/unix-system/Stagehand/blob/main/packages/claude-mod/README.md) for details.
@@ -203,7 +203,7 @@ By default, the call waits up to 90 seconds. It then returns the available repor
 | `setup`? | object[] |  |
 | `teardown`? | object[] |  |
 | `timeout`? | string \| number | Time limit for the full run (default 60s) |
-| `failOnError`? | boolean | Fail the active step on any error-level Output (default true) |
+| `failOnError`? | boolean \| `any` | `true` (default) = script errors fail the active step, and asset, engine, and plugin errors are ignored; `any` = every error; `false` = none |
 | `ignoreErrors`? | string[] | Lua patterns of known error logs that neither fail steps nor count in `log.noErrors` |
 | `name`? | string | Run name for the report (default adhoc) |
 | `wait`? | boolean \| duration | true/omitted = wait up to 90s; false = return the runId at once; a duration = that cap. Past the cap the partial report is returned and the run continues |

@@ -124,8 +124,8 @@
     }
   },
   "log.noErrors": {
-    "source": "No error-level Output captured since run start.",
-    "summary": "True if Stagehand recorded no error-level Output after the start of the run.",
+    "source": "No script error captured in the Output since run start (failOnError: any counts every error).",
+    "summary": "True if Stagehand recorded no script error after the start of the run. With `failOnError: any`, every error counts.",
     "parameters": {
       "scope": {
         "source": "all = every node in the session (evaluated by the daemon over log events since run start); node = the resolved node only",

@@ -54,9 +54,26 @@ Add `until` to continue without a click when the user has done the action:
 Suites skip pauses, so a saved test must also pass without the user's action. See [Pauses](spec.md#pause) for all fields.
 To let the user try a change without a saved test, use `run_steps` with a `pause` as the last step.
 
+## Say what you test {#notes}
+
+Put a `note` above each part of a test. Write what the part tests, as you would tell a colleague:
+
+```yaml
+steps:
+  - note: Admins can change the time of day
+  - { do: game.cmdr, as: p1, command: time set 12 }
+  - { expect: instance.property, target: Lighting, prop: ClockTime, value: 12, within: 2s }
+  - note: The clock keeps its time after a player leaves
+  - { do: session.disconnect, as: p2 }
+```
+
+The **Stagehand Progress** panel shows the current note above the steps. The report shows which part failed.
+Describe the feature, not the steps. See [Notes](spec.md#notes) for the rules.
+
 ## Label your steps
 
 The `label` field identifies a step in reports, `step.*` events, and the Studio progress widget.
+Without a label, the widget writes a short title such as "Press E" or "Teleport to Blue Spawn".
 Add a label to each `lua` step. Without a label, the display shows `lua: <first line of code…>` and validation gives a warning.
 
 Labels also help identify repeated actions. For example, use `label: open the shop` and `label: buy the sword`.
@@ -201,7 +218,7 @@ Read it in this order:
 
 1. Read `error.code` to identify the failure type. See the [error codes](protocol.md#error-object) for their meanings.
 2. Compare `expected` and `actual` to find the difference in state.
-3. Read log events with the same `stepId`. With `failOnError: true`, an error log from any session node fails the active step.
+3. Read log events with the same `stepId`. By default, a script error from any session node fails the active step. An event with `ignored: true` did not affect the result. Set [`failOnError: any`](spec.md#errors-in-the-output) if asset and engine errors must also fail the test.
 4. Read `hint`, if present. A failed immediate check can need `within: 2s` to give time for replication or deferred handlers. An attribute set only on a client can need `on: client`.
 5. Use `run_steps` to repeat the failed steps. Without session settings, this tool reuses the current session. Set an expectation to `soft: true` to continue after failure. Use a labeled `lua` step to return state values when necessary. The report shows return values without a `save` field.
 
@@ -250,6 +267,7 @@ Do not use modifier names for hook parameters. If necessary, pass these paramete
 - Use actor selectors such as `@p1.character` instead of fixed player instance names.
 - Set cleanup steps to `soft: true`.
 - Move long or repeated Lua operations into game hooks.
+- Add a `note` above each part of a test with more than a few steps.
 - Add a label to each `lua` step.
 - Use fragments for steps shared by two or more tests.
 - Put hook parameters that share a modifier name under `with`.

@@ -132,11 +132,18 @@ It docks the copy at the position of the edit widget. In a multiplayer test, it 
 The daemon does this once per test window. If you close the widget, it stays closed for that test.
 With the HTTP transport, select **Progress** in the client window's Stagehand toolbar.
 
-- **Header:** shows the run name, status, progress bar, and results by target. The subtitle identifies the active step.
-- **Running step:** shows elapsed time and the time limit, for example `2.4s / 10s`. A bar turns amber after 75% of the limit. Completed steps show their duration.
-- **Client windows:** mark local steps with **YOU**. Consecutive steps on other targets appear in a single expandable group. The active or first failed group expands automatically. Select **MINE / ALL** to control grouping. The main window always lists all steps.
-- **Short panels:** a panel with little height shows the header in one line, so that the steps stay visible.
-- **Labels:** show the step's `label` value. Lua steps without labels show their code. Add a label to each Lua step.
+- **Header:** shows the run name, status, progress bar, step number, and run time. A client window also shows **YOU ARE P1**.
+- **Testing card:** shows the [note](spec.md#notes) of the active step, which says what the test examines now. After a failure, it shows the note of the failed step.
+- **Steps:** one list in the order of the test. The active step stays near the top. Earlier and later steps fold into one row each. Select the row to open it.
+- **Players:** the tag at the right shows the player that the step is about. In a client window, **YOU** marks the steps of its player. **SERVER** marks steps without a player.
+- **Parallel steps:** branches of a `parallel` step are next to each other in columns. A finished branch shows which branch it waits for. Below the columns, the list continues.
+- **Timed waits:** a `wait: 8s` step is a line across the list with a countdown, for example `waiting… (6s)`.
+- **Times:** the widget shows a time for steps of 0.1 seconds or more. It turns amber and shows the time limit after 75% of the limit.
+- **After the run:** a test with notes shows one row per note with its result, and the failed steps. Select a row to see its steps.
+- **Short panels:** a panel with little height shows the header in one line, so that the note and the active step stay visible.
+- **Titles:** the widget shows the step's `label` value, or a plain-English title. Lua steps without labels show their code. Add a label to each Lua step.
+
+If you scroll or open a row, the list does not follow the test for eight seconds.
 
 ### Pauses {#pauses}
 

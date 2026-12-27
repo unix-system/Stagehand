@@ -128,3 +128,18 @@ export function padEnd(s: string, n: number): string {
 export function padStart(s: string, n: number): string {
   return s.length >= n ? s : ' '.repeat(n - s.length) + s
 }
+
+/** Text of a timed wait: "waiting… (6s)", counting down while it runs, then "waited 8s". */
+export function waitText(s: { status: string; label: string; waitMs: number | null; elapsedMs: number | null }): string {
+  const total = s.waitMs ?? 0
+  if (total <= 0) return s.status === 'passed' ? 'waited' : 'waiting…'
+  const left = s.status === 'running' ? Math.max(0, total - (s.elapsedMs ?? 0)) : total
+  const time = left >= 1000 || left <= 0 ? `${Math.ceil(left / 1000)}s` : fmtSeconds(left)
+  return s.status === 'passed' ? `waited ${time}` : `waiting… (${time})`
+}
+
+/** `text` in the middle of a line across `width` cells. */
+export function divider(text: string, width: number): string {
+  const side = Math.max(2, Math.floor((width - text.length - 2) / 2))
+  return `${'─'.repeat(side)} ${text} ${'─'.repeat(Math.max(2, width - side - text.length - 2))}`
+}

@@ -10,7 +10,7 @@ design; `docs/protocol.md`, `docs/spec.md` and `schema/*.json` are the contracts
 | Path | What | Toolchain |
 |---|---|---|
 | `packages/mcp/` | `stagehand-mcp`: MCP server (stdio) + Studio transports + engine + stores. Built with esbuild (`scripts/build.mjs`). `src/{broker,engine,spec,server,store}` | TypeScript strict, NodeNext ESM, vitest, ajv, zod |
-| `plugin/` | Studio plugin (Rojo project → `Stagehand.rbxm`). `src/{Node,Runner,Resolve,Conditions,Registry,Launcher,LogCapture,Headless}.luau`, `src/Actions/*.luau`, `src/UI/` | Luau, Rojo, Lune tests in `plugin/tests`, selene, stylua |
+| `plugin/` | Studio plugin (Rojo project → `Stagehand.rbxm`). `src/{Node,Runner,Resolve,Conditions,Registry,Launcher,LogCapture,LogOrigin,Headless}.luau`, `src/Actions/*.luau`, `src/UI/` | Luau, Rojo, Lune tests in `plugin/tests`, selene, stylua |
 | `hooks/` | `stagehand-hooks` Wally package: `Hooks.server{}` / `Hooks.client{}` expose game-specific `game.*` actions through a BindableFunction | Luau |
 | `packages/claude-mod/` | `stagehand-progress`: Claude Code mod (function hooks) that shows runs live in a band, a pane and the status line by polling `get_run`/`tail_run` over the session's MCP connection. Not a pnpm package | `claude plugin validate/test`, tsc against the engine-laid types |
 | `tools/` | `gen-catalog.luau` (Lune) regenerates `schema/catalog.json`; `lib/loader.luau` loads plugin modules outside Studio | Lune |
@@ -22,9 +22,9 @@ design; `docs/protocol.md`, `docs/spec.md` and `schema/*.json` are the contracts
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm -r build && pnpm -r test                     # daemon: tsc build + vitest (263 tests)
+pnpm -r build && pnpm -r test                     # daemon: tsc build + vitest (275 tests)
 pnpm --filter stagehand-mcp lint                  # tsc --noEmit
-lune run plugin/tests/run.luau                    # plugin unit tests against a stub DataModel (105)
+lune run plugin/tests/run.luau                    # plugin unit tests against a stub DataModel (119)
 lune run tools/gen-catalog.luau schema/catalog.json && git diff --exit-code schema/catalog.json
 stylua --check --config-path plugin/stylua.toml plugin hooks tools examples/place/src
 cd plugin && selene generate-roblox-std && selene . ../hooks   # needs network for the API dump

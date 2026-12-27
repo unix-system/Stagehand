@@ -94,8 +94,9 @@ function PauseCard.new(parent: Instance, props: { [string]: any }?)
 			Parent = frame,
 		})
 	end
-	self.message = paragraph(2, 14, C.text)
-	self.untilText = paragraph(3, 11, C.muted)
+	self.about = paragraph(2, 12, C.running)
+	self.message = paragraph(3, 14, C.text)
+	self.untilText = paragraph(4, 11, C.muted)
 	self.note = new("TextBox", {
 		Text = "",
 		PlaceholderText = "Note for the agent (optional)",
@@ -109,7 +110,7 @@ function PauseCard.new(parent: Instance, props: { [string]: any }?)
 		BackgroundColor3 = C.track,
 		AutomaticSize = Enum.AutomaticSize.Y,
 		Size = UDim2.new(1, 0, 0, 28),
-		LayoutOrder = 4,
+		LayoutOrder = 5,
 		Parent = frame,
 	}, {
 		corner(6),
@@ -125,7 +126,7 @@ function PauseCard.new(parent: Instance, props: { [string]: any }?)
 		Size = UDim2.new(1, 0, 0, 28),
 		AutomaticSize = Enum.AutomaticSize.Y,
 		BackgroundTransparency = 1,
-		LayoutOrder = 5,
+		LayoutOrder = 6,
 		Parent = frame,
 	}, {
 		new("UIListLayout", {
@@ -149,8 +150,9 @@ function PauseCard:setTight(tight: boolean)
 	local edge = UDim.new(0, if tight then 6 else 10)
 	self.padding.PaddingTop, self.padding.PaddingBottom = edge, edge
 	self.rows.Padding = UDim.new(0, if tight then 5 else 8)
-	self.buttons.LayoutOrder = if tight then 2 else 5
-	self.message.LayoutOrder = if tight then 1 else 2
+	self.buttons.LayoutOrder = if tight then 2 else 6
+	self.message.LayoutOrder = if tight then 1 else 3
+	self.about.LayoutOrder = if tight then 3 else 2
 	self.head.LayoutOrder = if tight then 0 else 1
 end
 
@@ -164,8 +166,9 @@ function PauseCard:send(action: string)
 	self.answer(action, self.note.Text)
 end
 
---- Show a pause (nil hides the card). `answer(action, note)` reports what the person chose.
-function PauseCard:set(pause: any?, mine: string?, answer: Answer?)
+--- Show a pause (nil hides the card). `answer(action, note)` reports what the person chose; `about` is the note
+--- of the test section the pause is in.
+function PauseCard:set(pause: any?, mine: string?, answer: Answer?, about: string?)
 	self.answer = answer
 	if not pause then
 		self.key = nil
@@ -182,6 +185,8 @@ function PauseCard:set(pause: any?, mine: string?, answer: Answer?)
 	end
 	local view = Model.pauseView(pause, mine)
 	self.title.Text = view.title
+	self.about.Text = if about then "Testing: " .. about else ""
+	self.about.Visible = about ~= nil
 	self.message.Text = view.message
 	self.untilText.Text = view.untilText
 	self.untilText.Visible = view.untilText ~= ""
@@ -223,12 +228,12 @@ function PauseCard.banner()
 		TextSize = 11,
 		TextColor3 = C.muted,
 		Size = UDim2.new(1, 0, 0, 14),
-		LayoutOrder = 6,
+		LayoutOrder = 7,
 		Parent = card.frame,
 	})
 
 	-- Folds down to its title, so it does not cover the part of the game that is being tried out.
-	local parts = { card.message, card.untilText, card.note, card.buttons, card.shortcut }
+	local parts = { card.about, card.message, card.untilText, card.note, card.buttons, card.shortcut }
 	local folded = false
 	local fold = new("TextButton", {
 		Text = "Hide",
@@ -248,6 +253,7 @@ function PauseCard.banner()
 			p.Visible = not folded
 		end
 		if not folded then
+			card.about.Visible = card.about.Text ~= ""
 			card.untilText.Visible = card.untilText.Text ~= ""
 			card.buttons.Visible = card.sentAt == nil
 		end
@@ -257,11 +263,11 @@ function PauseCard.banner()
 		render()
 	end)
 	local set = PauseCard.set
-	function card:set(pause, mine, answer)
+	function card:set(pause, mine, answer, about)
 		if pause and pause.stepId ~= self.key then
 			folded = false
 		end
-		set(self, pause, mine, answer)
+		set(self, pause, mine, answer, about)
 		render()
 	end
 

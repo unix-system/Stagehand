@@ -27,6 +27,12 @@ export interface PlanStep extends WireStep {
   daemon: boolean;
   /** One-line description for reports. */
   display: string;
+  /** The player that the step is about: `as`, or the only player of an action that needs one. */
+  player: number | null;
+  /** Text of the `note` above the step: what this section tests. */
+  note: string | null;
+  /** `session.wait` only: how long it waits (0 = not known before the run). */
+  waitMs: number | null;
 }
 
 /** Wait for the person at Studio, or for `until`. Runs in the daemon. */
@@ -80,7 +86,8 @@ export interface Plan {
   tags: string[];
   session: NormalizedSession;
   timeoutMs: number;
-  failOnError: boolean;
+  /** true: script errors fail the active step; "any": every error does. */
+  failOnError: boolean | "any";
   /** Lua patterns for error logs to ignore. */
   ignoreErrors: string[];
   /** actor name -> playerIndex (p1..pN plus aliases). */

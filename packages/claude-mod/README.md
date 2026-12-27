@@ -5,12 +5,12 @@ A Claude Code mod that shows Stagehand playtests live, inside Claude Code, while
 While a run started with `run_test`, `run_steps` or `run_suite` is active you get:
 
 - **A band above the prompt** (any terminal width): run name, overall bar, `finished/total`, the running
-  step with its target tag and `elapsed / budget` (amber from 75 % of the budget), the last finished step
-  or the failure reason and hint. It collapses to one summary line when the run ends and clears on your next
+  step with its target tag and `elapsed / budget` (amber from 75 % of the budget), what the
+  test examines now (its `note`), or the last finished step, or the failure reason and hint. It collapses to one summary line when the run ends and clears on your next
   prompt.
 - **A pane** (`/stagehand`; `/stagehand off` closes it; opened automatically where it docks beside the
   transcript, which the terminal does from 144 columns, or 110 once you have opened it yourself):
-  status pill, session mode and players, per-target counts (`SERVER 3/5  P1 3/7`), every step with its
+  status pill, session mode and players, the current `note`, per-player counts (`SERVER 3/5  P1 3/7`), every step with its
   status glyph, target, label and duration or live budget bar, failed steps with reason and hint, the last
   game log lines, `Cancel run` (press twice) and `Copy report path`, and the last five runs under `Recent`.
 - **The status line** under the prompt (`stagehand ▶ spawn-two-players 7/16 · P1 click Play 2.4s / 10s`).

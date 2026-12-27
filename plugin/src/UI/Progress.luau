@@ -1,18 +1,15 @@
 --!nonstrict
 --[[
-	"Stagehand Progress" dock widget, one per Studio window of a test: the edit node's covers the
-	main window, and each multiplayer client node shows its own (steps it runs are marked YOU). The
-	daemon pushes a snapshot with the `progress` command (docs/protocol.md); this shows the run name
-	and status, a progress bar, a per-client summary (Server / P1 / P2 …) and the step list tagged with
-	where each step runs, with failure reasons inline. Nothing is drawn in the game. The widget opens
-	itself when a new run starts.
+	"Stagehand Progress" dock widget, one per Studio window of a test: the edit node's covers the main window,
+	and each multiplayer client node shows its own (steps of its player are marked YOU). The daemon pushes a
+	snapshot with the `progress` command (docs/protocol.md).
 
-	Live feedback: the running step pulses, counts its elapsed time against its budget (a thin bar that
-	turns amber past 75 %), and finished steps show their duration. In a client window the runs of steps
-	that execute elsewhere (server, other players) fold into one clickable group row each; the group
-	holding the running or first failed step expands itself. "All / Mine" in the header turns that off.
+	From top to bottom: run name and status, how far the run is, a card with the note of the current section
+	(what is being tested, in the words of the test's author) and the timeline. The timeline is one stream in the
+	order of the test. The current step stays in the same place; finished and later steps fold into one row each.
+	Branches that run together stand side by side, and a timed wait is a line across the list.
 
-	All layout decisions live in ProgressModel (pure, unit-tested); this file only draws them.
+	What to show is decided in ProgressModel (pure, unit-tested); this file only draws it.
 ]]
 
 local Config = require(script.Parent.Parent.Config)
@@ -38,13 +35,23 @@ local PULSE_PERIOD = 0.9
 
 local new, corner, text = Kit.new, Kit.corner, Kit.text
 
-local function hex(c: Color3): string
-	return c:ToHex()
-end
+-- Colours of the players' tags; the player of this window is always C.running.
+local PLAYER_COLORS = {
+	Color3.fromRGB(240, 170, 60),
+	Color3.fromRGB(180, 140, 255),
+	Color3.fromRGB(80, 200, 190),
+	Color3.fromRGB(240, 130, 170),
+}
+-- After the person scrolled or unfolded something, the list stays where it is for this long.
+local HANDS_OFF = 8
 
--- Re-export the pure helpers so existing callers (and tests) keep working.
-Progress.tag = Model.tag
-Progress.summarize = Model.summarize
+local function tagColor(who: string): Color3
+	if who:find("YOU", 1, true) then
+		return C.running
+	end
+	local n = tonumber(who:match("^P(%d+)"))
+	return if n then PLAYER_COLORS[(n - 1) % #PLAYER_COLORS + 1] else C.muted
+end
 
 --- `opts.autoOpen` (default true): open the widget when a session starts and on each new run. Test
 --- DataModels pass false: a widget opened from there floats in the middle of the viewport. A daemon on the
@@ -53,11 +60,12 @@ Progress.summarize = Model.summarize
 function Progress.new(plugin: Plugin, opts: { autoOpen: boolean? }?)
 	local self = setmetatable({
 		autoOpen = not (opts and opts.autoOpen == false),
-		rows = {}, -- step rows by step index
-		groups = {}, -- group rows by group key
+		rows = {}, -- drawn rows and columns by their key in the model
+		live = {}, -- { row, step } of the running steps on screen, for the clocks
+		open = {}, -- keys of the rows the person unfolded in this run
+		focus = nil, -- key of the row the list last scrolled to
+		touchedAt = -math.huge, -- os.clock() when the person last scrolled or unfolded something
 		runId = nil,
-		expanded = {}, -- group key → boolean (user choice for this run)
-		showAll = false, -- "All": never fold other targets
 		snapshot = nil,
 		receivedAt = 0, -- os.clock() when the snapshot arrived (elapsed counters count on from it)
 		mine = nil,
@@ -139,25 +147,6 @@ function Progress.new(plugin: Plugin, opts: { autoOpen: boolean? }?)
 		Text = "Idle",
 		Parent = brand,
 	}, { corner(9), new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }) }) :: TextLabel
-	-- "All / Mine" toggle, shown only in client windows (where folding applies)
-	self.scopeButton = new("TextButton", {
-		AnchorPoint = Vector2.new(1, 0.5),
-		Position = UDim2.new(1, -62, 0.5, 0),
-		Size = UDim2.fromOffset(0, 18),
-		AutomaticSize = Enum.AutomaticSize.X,
-		BackgroundColor3 = C.track,
-		Font = Enum.Font.GothamBold,
-		TextSize = 10,
-		TextColor3 = C.muted,
-		Text = "MINE",
-		Visible = false,
-		Parent = brand,
-	}, { corner(9), new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }) }) :: TextButton
-	self.scopeButton.Activated:Connect(function()
-		self.showAll = not self.showAll
-		self:_render()
-	end)
-
 	self.title = text({
 		Text = "No run yet",
 		TextSize = 15,
@@ -177,20 +166,9 @@ function Progress.new(plugin: Plugin, opts: { autoOpen: boolean? }?)
 		LayoutOrder = 3,
 		Parent = head,
 	})
-	self.summary = text({
-		Text = "",
-		RichText = true,
-		TextSize = 11,
-		Font = Enum.Font.GothamBold,
-		TextColor3 = C.muted,
-		Size = UDim2.new(1, 0, 0, 14),
-		TextTruncate = Enum.TextTruncate.AtEnd,
-		LayoutOrder = 4,
-		Parent = head,
-	})
 	local track = new(
 		"Frame",
-		{ Size = UDim2.new(1, 0, 0, 4), BackgroundColor3 = C.track, LayoutOrder = 5, Parent = head },
+		{ Size = UDim2.new(1, 0, 0, 4), BackgroundColor3 = C.track, LayoutOrder = 4, Parent = head },
 		{ corner(2) }
 	)
 	self.bar = new(
@@ -198,6 +176,8 @@ function Progress.new(plugin: Plugin, opts: { autoOpen: boolean? }?)
 		{ Size = UDim2.fromScale(0, 1), BackgroundColor3 = C.running, Parent = track },
 		{ corner(2) }
 	)
+
+	self.note = self:_noteCard(root)
 
 	self.pausePane = new("ScrollingFrame", {
 		Name = "PausePane",
@@ -213,6 +193,7 @@ function Progress.new(plugin: Plugin, opts: { autoOpen: boolean? }?)
 	-- inset by the width of its outline, and clear of the scroll bar
 	self.pauseCard = PauseCard.new(self.pausePane, { Position = UDim2.fromOffset(1, 1), Size = UDim2.new(1, -6, 0, 0) })
 	self.list = new("ScrollingFrame", {
+		VerticalScrollBarInset = Enum.ScrollBarInset.Always, -- rows keep their width when the bar comes and goes
 		Name = "Steps",
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
@@ -222,6 +203,11 @@ function Progress.new(plugin: Plugin, opts: { autoOpen: boolean? }?)
 		CanvasSize = UDim2.new(),
 		Parent = root,
 	}, { new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2) }) }) :: ScrollingFrame
+	self.list.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseWheel then
+			self.touchedAt = os.clock()
+		end
+	end)
 
 	self.root = root
 	self:_layout()
@@ -234,7 +220,58 @@ function Progress.new(plugin: Plugin, opts: { autoOpen: boolean? }?)
 	return self
 end
 
---- Fit header, pause card and step list to the height the panel has.
+--- The card with the current note: what is being tested now.
+function Progress:_noteCard(root: Frame)
+	local frame = new("Frame", {
+		Name = "Note",
+		BackgroundColor3 = C.bg:Lerp(C.running, 0.16),
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		Visible = false,
+		Parent = root,
+	}, { corner(8) })
+	local accent = new(
+		"Frame",
+		{ Size = UDim2.new(0, 4, 1, 0), BackgroundColor3 = C.running, BorderSizePixel = 0, Parent = frame }
+	)
+	local caption = text({
+		Text = "TESTING",
+		TextSize = 10,
+		Font = Enum.Font.GothamBold,
+		TextColor3 = C.running,
+		Position = UDim2.fromOffset(14, 7),
+		Size = UDim2.new(1, -24, 0, 12),
+		Parent = frame,
+	})
+	local body = text({
+		Text = "",
+		TextSize = 15,
+		Font = Enum.Font.GothamBold,
+		TextWrapped = true,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextYAlignment = Enum.TextYAlignment.Center,
+		Parent = frame,
+	})
+	return { frame = frame, accent = accent, caption = caption, body = body }
+end
+
+--- Height that the note needs with its caption at this width; nil without a note.
+function Progress:_noteHeight(): number?
+	local card = self.note
+	if card.body.Text == "" then
+		return nil
+	end
+	local lines = 1
+	pcall(function()
+		local width = math.max(60, self.root.AbsoluteSize.X - 24 - 24)
+		local size = game:GetService("TextService")
+			:GetTextSize(card.body.Text, card.body.TextSize, card.body.Font, Vector2.new(width, 1000))
+		lines = math.max(1, math.ceil(size.Y / card.body.TextSize - 0.01))
+	end)
+	return 7 + 12 + 3 + math.ceil(lines * 15 * 1.2) + 8
+end
+
+--- Fit header, note, pause card and step list to the height the panel has.
 function Progress:_layout()
 	local height = self.root.AbsoluteSize.Y - 20 -- its padding
 	local card = self.pauseCard.frame
@@ -242,13 +279,25 @@ function Progress:_layout()
 	if paused then
 		self.pauseCard:setTight(Model.tightCard(height))
 	end
-	local at = Model.layout(height, if paused then card.AbsoluteSize.Y else nil)
+	local noteNeeds = self:_noteHeight()
+	local at = Model.layout(height, if paused then card.AbsoluteSize.Y else nil, noteNeeds)
 	self.head.Visible = at.header ~= "none"
-	for _, line in ipairs({ self.title, self.subtitle, self.summary }) do
+	for _, line in ipairs({ self.title, self.subtitle }) do
 		line.Visible = at.header == "full"
 	end
-	self.brand.Text = if at.header == "full" then "STAGEHAND" else self.title.Text
+	self.brand.Text = if at.header == "full" then self.brandText or "STAGEHAND" else self.title.Text
 	self.brand.TextColor3 = if at.header == "full" then C.muted else C.text
+
+	local note = self.note
+	note.frame.Visible = at.noteHeight > 0
+	note.frame.Position = UDim2.fromOffset(0, at.top)
+	note.frame.Size = UDim2.new(1, 0, 0, at.noteHeight)
+	-- no room for all of it: the words matter more than the caption
+	local whole = noteNeeds ~= nil and at.noteHeight >= noteNeeds
+	note.caption.Visible = whole
+	note.body.Position = UDim2.fromOffset(14, if whole then 22 else 2)
+	note.body.Size = UDim2.new(1, -24, 1, if whole then -28 else -4)
+
 	self.pausePane.Visible = paused
 	self.pausePane.Position = UDim2.fromOffset(0, at.top)
 	self.pausePane.Size = UDim2.new(1, 0, 0, at.cardHeight)
@@ -257,157 +306,355 @@ function Progress:_layout()
 end
 
 -- Rows -----------------------------------------------------------------------------------------
+-- A row keeps its instances for the whole run (self.rows, by the model's key) and one height per kind, so that
+-- the list moves only when the test moves on.
 
-function Progress:_row(i: number)
-	local row = self.rows[i]
-	if row then
-		return row
-	end
-	local frame = new("Frame", {
-		Size = UDim2.new(1, -6, 0, 0),
-		AutomaticSize = Enum.AutomaticSize.Y,
-		BackgroundColor3 = C.row,
-		BackgroundTransparency = 1,
-		Parent = self.list,
-	}, {
-		corner(6),
-		new("UIPadding", {
-			PaddingLeft = UDim.new(0, 6),
-			PaddingRight = UDim.new(0, 6),
-			PaddingTop = UDim.new(0, 4),
-			PaddingBottom = UDim.new(0, 4),
-		}),
-	})
+local function pad(x: number, y: number): UIPadding
+	return new("UIPadding", {
+		PaddingLeft = UDim.new(0, x),
+		PaddingRight = UDim.new(0, x),
+		PaddingTop = UDim.new(0, y),
+		PaddingBottom = UDim.new(0, y),
+	}) :: UIPadding
+end
+
+local function dotOf(parent: Instance, x: number)
 	local dot = new(
 		"Frame",
-		{ Position = UDim2.fromOffset(0, 4), Size = UDim2.fromOffset(8, 8), Parent = frame },
+		{ Position = UDim2.fromOffset(x, 4), Size = UDim2.fromOffset(8, 8), Parent = parent },
 		{ corner(4) }
 	)
-	local dotStroke = new("UIStroke", { Thickness = 1.5, Parent = dot })
-	local label = text({
-		Position = UDim2.fromOffset(16, 0),
-		Size = UDim2.new(1, -110, 0, 16),
-		TextSize = 12,
-		Font = Enum.Font.Gotham,
-		TextTruncate = Enum.TextTruncate.AtEnd,
-		Parent = frame,
-	})
-	-- elapsed / duration, right of the label, left of the tag
-	local time = text({
-		AnchorPoint = Vector2.new(1, 0),
-		Position = UDim2.new(1, -50, 0, 0),
-		Size = UDim2.fromOffset(60, 16),
-		TextSize = 10,
-		Font = Enum.Font.Code,
-		TextColor3 = C.muted,
-		TextXAlignment = Enum.TextXAlignment.Right,
-		Parent = frame,
-	})
-	local tag = text({
-		AnchorPoint = Vector2.new(1, 0),
-		Position = UDim2.fromScale(1, 0),
-		Size = UDim2.fromOffset(46, 16),
-		TextSize = 10,
-		Font = Enum.Font.GothamBold,
-		TextXAlignment = Enum.TextXAlignment.Right,
-		Parent = frame,
-	})
-	-- budget bar under the label while the step runs
-	local budgetTrack = new("Frame", {
-		Position = UDim2.fromOffset(16, 17),
-		Size = UDim2.new(1, -16, 0, 2),
-		BackgroundColor3 = C.track,
-		BorderSizePixel = 0,
-		Visible = false,
-		Parent = frame,
-	}, { corner(1) })
-	local budget = new(
-		"Frame",
-		{ Size = UDim2.fromScale(0, 1), BackgroundColor3 = C.running, BorderSizePixel = 0, Parent = budgetTrack },
-		{ corner(1) }
-	)
-	local reason = text({
-		Position = UDim2.fromOffset(16, 20),
-		Size = UDim2.new(1, -16, 0, 0),
+	return dot, new("UIStroke", { Thickness = 1.5, Parent = dot })
+end
+
+local function setDot(row: any, status: string)
+	local color = C[status] or C.muted
+	row.dot.BackgroundColor3 = color
+	row.dot.BackgroundTransparency = if status == "pending" then 1 else 0
+	row.dotStroke.Color = color
+end
+
+local build = {}
+
+function build.step(_self)
+	local frame = new("Frame", {
+		Size = UDim2.fromScale(1, 0),
 		AutomaticSize = Enum.AutomaticSize.Y,
-		TextSize = 11,
-		Font = Enum.Font.Gotham,
-		TextColor3 = C.failed,
-		TextWrapped = true,
-		Visible = false,
-		Parent = frame,
-	})
-	row = {
+		BackgroundColor3 = C.running,
+	}, { corner(6), pad(6, 4) })
+	local dot, dotStroke = dotOf(frame, 0)
+	return {
 		frame = frame,
 		dot = dot,
 		dotStroke = dotStroke,
-		label = label,
-		time = time,
-		tag = tag,
-		budgetTrack = budgetTrack,
-		budget = budget,
-		reason = reason,
+		label = text({
+			Position = UDim2.fromOffset(16, 0),
+			TextSize = 12,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			Parent = frame,
+		}),
+		-- elapsed / duration, right of the label, left of the tag
+		time = text({
+			AnchorPoint = Vector2.new(1, 0),
+			TextSize = 10,
+			Font = Enum.Font.Code,
+			TextXAlignment = Enum.TextXAlignment.Right,
+			Parent = frame,
+		}),
+		tag = text({
+			AnchorPoint = Vector2.new(1, 0),
+			Position = UDim2.fromScale(1, 0),
+			Size = UDim2.fromOffset(46, 16),
+			TextSize = 10,
+			Font = Enum.Font.GothamBold,
+			TextXAlignment = Enum.TextXAlignment.Right,
+			Parent = frame,
+		}),
+		reason = text({
+			Position = UDim2.fromOffset(16, 18),
+			Size = UDim2.new(1, -16, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			TextSize = 11,
+			Font = Enum.Font.Gotham,
+			TextColor3 = C.failed,
+			TextWrapped = true,
+			Visible = false,
+			Parent = frame,
+		}),
 	}
-	self.rows[i] = row
-	return row
 end
 
-function Progress:_groupRow(key: string)
-	local row = self.groups[key]
-	if row then
-		return row
-	end
-	local frame = new("TextButton", {
-		Size = UDim2.new(1, -6, 0, 24),
-		BackgroundColor3 = C.row,
-		BackgroundTransparency = 0.96,
-		Text = "",
-		AutoButtonColor = false,
-		Parent = self.list,
-	}, {
-		corner(6),
-		new("UIPadding", {
-			PaddingLeft = UDim.new(0, 6),
-			PaddingRight = UDim.new(0, 6),
-			PaddingTop = UDim.new(0, 4),
-			PaddingBottom = UDim.new(0, 4),
-		}),
-	}) :: TextButton
-	local chevron = text({
-		Position = UDim2.fromOffset(0, 0),
-		Size = UDim2.fromOffset(12, 16),
-		TextSize = 11,
-		Font = Enum.Font.GothamBold,
-		TextColor3 = C.muted,
-		Text = "▸",
+--- "—— waiting… (8s) ——"; the line fills while the wait runs.
+function build.wait(_self)
+	local frame = new("Frame", { Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1 })
+	local line = new("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.fromScale(0, 0.5),
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = C.track,
+		BorderSizePixel = 0,
 		Parent = frame,
 	})
-	local dot = new(
-		"Frame",
-		{ Position = UDim2.fromOffset(14, 4), Size = UDim2.fromOffset(8, 8), Parent = frame },
-		{ corner(4) }
-	)
-	local dotStroke = new("UIStroke", { Thickness = 1.5, Parent = dot })
-	local label = text({
-		Position = UDim2.fromOffset(30, 0),
-		Size = UDim2.new(1, -30, 0, 16),
+	local fill = new("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.fromScale(0, 0.5),
+		Size = UDim2.fromOffset(0, 2),
+		BackgroundColor3 = C.running,
+		BorderSizePixel = 0,
+		Parent = frame,
+	})
+	local label = new("TextLabel", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(0, 16),
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundColor3 = C.bg,
+		BorderSizePixel = 0,
+		Font = Enum.Font.GothamMedium,
 		TextSize = 11,
-		Font = Enum.Font.Gotham,
+		ZIndex = 2,
+		Parent = frame,
+	}, { pad(8, 0) })
+	return { frame = frame, line = line, fill = fill, label = label }
+end
+
+local function foldable(self, key: string, height: number)
+	local frame = new("TextButton", {
+		Size = UDim2.new(1, 0, 0, height),
+		BackgroundColor3 = C.row,
+		BackgroundTransparency = 1,
+		Text = "",
+		AutoButtonColor = false,
+	}, { corner(6), pad(6, 4) }) :: TextButton
+	-- turned with Rotation: the fonts have no triangles
+	local chevron = text({
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromOffset(4, 8),
+		Size = UDim2.fromOffset(12, 12),
+		TextXAlignment = Enum.TextXAlignment.Center,
+		TextSize = 12,
+		Font = Enum.Font.GothamBold,
 		TextColor3 = C.muted,
-		TextTruncate = Enum.TextTruncate.AtEnd,
+		Text = ">",
 		Parent = frame,
 	})
 	frame.Activated:Connect(function()
-		local cur = self.expanded[key]
-		if cur == nil then
-			cur = self._autoExpanded and self._autoExpanded[key] or false
+		if chevron.Visible then
+			self.open[key] = not self.open[key] or nil
+			self.touchedAt = os.clock()
+			self:_render()
 		end
-		self.expanded[key] = not cur
-		self:_render()
 	end)
-	row = { frame = frame, chevron = chevron, dot = dot, dotStroke = dotStroke, label = label }
-	self.groups[key] = row
+	return { frame = frame, chevron = chevron }
+end
+
+function build.fold(self, key: string)
+	local row: any = foldable(self, key, 24)
+	row.label = text({
+		Position = UDim2.fromOffset(16, 0),
+		Size = UDim2.new(1, -16, 0, 16),
+		TextSize = 11,
+		Font = Enum.Font.Gotham,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Parent = row.frame,
+	})
 	return row
+end
+
+function build.heading(self, key: string)
+	local row: any = foldable(self, key, 0)
+	row.frame.AutomaticSize = Enum.AutomaticSize.Y
+	row.dot, row.dotStroke = dotOf(row.frame, 16)
+	row.label = text({
+		Size = UDim2.fromScale(1, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		TextSize = 12,
+		Font = Enum.Font.GothamBold,
+		TextWrapped = true,
+		Parent = row.frame,
+	})
+	return row
+end
+
+--- Branches that run together: columns side by side, two in a row.
+function build.parallel(_self)
+	local frame = new("Frame", {
+		Size = UDim2.fromScale(1, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+	}, {
+		pad(0, 4),
+		new("UIListLayout", {
+			FillDirection = Enum.FillDirection.Horizontal,
+			SortOrder = Enum.SortOrder.LayoutOrder,
+			Padding = UDim.new(0, 6),
+			Wraps = true,
+		}),
+	})
+	return { frame = frame }
+end
+
+function build.column(_self)
+	local frame = new("Frame", {
+		Size = UDim2.new(0.5, -3, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = C.row,
+		BackgroundTransparency = 0.95,
+	}, {
+		corner(6),
+		pad(4, 6),
+		new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2) }),
+	})
+	local stroke = new("UIStroke", { Transparency = 0.5, Parent = frame })
+	local title = text({
+		Size = UDim2.new(1, 0, 0, 14),
+		TextSize = 10,
+		Font = Enum.Font.GothamBold,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		LayoutOrder = 0,
+		Parent = frame,
+	})
+	-- of its running step: beside the step it would leave no room for the words
+	local time = text({
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.fromScale(1, 0),
+		Size = UDim2.new(0.5, -4, 1, 0),
+		TextSize = 10,
+		Font = Enum.Font.Code,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		Parent = title,
+	})
+	local waiting = text({
+		Size = UDim2.new(1, 0, 0, 16),
+		TextSize = 11,
+		Font = Enum.Font.Gotham,
+		TextColor3 = C.muted,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		LayoutOrder = 1000,
+		Parent = frame,
+	})
+	return { frame = frame, stroke = stroke, title = title, time = time, waiting = waiting }
+end
+
+local fill = {}
+
+function fill.step(self, row, r, tags: boolean, column: any)
+	local s = r.steps[1]
+	local st = tostring(s.status)
+	local running = st == "running"
+	setDot(row, st)
+	row.frame.BackgroundTransparency = if running then 0.8 else 1
+	row.label.Text = tostring(s.display or s.id)
+	row.label.TextColor3 = if running or st == "failed" then C.text else C.muted
+	row.label.Font = if running then Enum.Font.GothamBold else Enum.Font.Gotham
+	local who = if tags then Model.who(s, self.mine) else ""
+	row.tag.Text = who
+	row.tag.TextColor3 = tagColor(who)
+	row.tag.TextTransparency = if running or st == "pending" then 0 else 0.4
+	row.tagWidth = if tags then 50 else 0
+	row.column = column
+	row.label.TextWrapped = column ~= nil
+	row.label.AutomaticSize = if column then Enum.AutomaticSize.Y else Enum.AutomaticSize.None
+	row.reason.Text = if st == "failed" and s.reason then tostring(s.reason) else ""
+	row.reason.Visible = row.reason.Text ~= ""
+	self:_clock(row, s)
+end
+
+function fill.wait(self, row, r)
+	local s = r.steps[1]
+	local running = s.status == "running"
+	row.label.TextColor3 = if running then C.running else C.muted
+	row.label.TextTransparency = if running or s.status == "pending" then 0 else 0.4
+	row.fill.Visible = running
+	self:_clock(row, s)
+end
+
+function fill.fold(_self, row, r)
+	row.chevron.Rotation = if r.open then 90 else 0
+	row.label.Text = r.text
+	row.label.TextColor3 = if r.status == "failed" then C.failed else C.muted
+end
+
+function fill.heading(_self, row, r)
+	row.chevron.Visible = r.folds == true
+	row.chevron.Rotation = if r.open then 90 else 0
+	row.dot.Visible = r.folds == true
+	row.label.Position = UDim2.fromOffset(if r.folds then 32 else 0, 0)
+	row.label.Size = UDim2.new(1, if r.folds then -32 else 0, 0, 16)
+	row.label.Text = r.text
+	row.label.TextColor3 = if r.folds and r.status == "failed" then C.failed else C.text
+	if r.folds then
+		setDot(row, r.status)
+	end
+end
+
+function fill.parallel(self, row, r)
+	for i, c in ipairs(r.columns) do
+		local column = self:_take("column", c.key, row.frame, i)
+		local busy = c.status == "running"
+		column.title.Text = c.title
+		column.title.TextColor3 = tagColor(c.title)
+		column.stroke.Color = if busy then C.running elseif c.status == "failed" then C.failed else C.track
+		column.waiting.Text = c.waiting or ""
+		column.waiting.Visible = c.waiting ~= nil
+		column.time.Text = ""
+		self:_draw(column.frame, c.rows, c.tags, column)
+	end
+end
+
+--- The row with this key, made on first use, as number `order` in `parent`.
+function Progress:_take(kind: string, key: string, parent: Instance, order: number)
+	local row = self.rows[key]
+	if not row then
+		row = build[kind](self, key)
+		row.frame.Name = key
+		self.rows[key] = row
+	end
+	if row.frame.Parent ~= parent then
+		row.frame.Parent = parent
+	end
+	row.frame.LayoutOrder = order
+	row.frame.Visible = true
+	self.used[key] = true
+	return row
+end
+
+function Progress:_draw(parent: Instance, rows: { Model.Row }, tags: boolean, column: any)
+	for i, r in ipairs(rows) do
+		local row = self:_take(r.kind, r.key, parent, i)
+		fill[r.kind](self, row, r, tags, column)
+	end
+end
+
+--- Time of a step or wait, as of now.
+function Progress:_clock(row, s)
+	local running = s.status == "running"
+	local elapsed = if running then self:_elapsed(s) else nil
+	if running then
+		self.live[row] = s
+	end
+	if row.fill then
+		row.label.Text = Model.waitText(s, elapsed)
+		local total = tonumber(s.waitMs) or 0
+		row.fill.Size = UDim2.new(if total > 0 then math.clamp((elapsed or 0) / total, 0, 1) else 0, 0, 0, 2)
+		return
+	end
+	local _, warn = Model.budget(elapsed or 0, tonumber(s.timeoutMs))
+	local label = if row.column then row.column.time else row.time
+	if running or not row.column then
+		label.Text = Model.timeText(s, elapsed, row.column ~= nil)
+		label.TextColor3 = if running and warn then C.warn else C.muted
+	end
+	if row.column then
+		row.time.Text = ""
+	end
+	-- the time is right-aligned in a monospaced font and grows to the left, towards the label
+	local width = if row.time.Text == "" then 0 else #row.time.Text * 6 + 6
+	row.time.Position = UDim2.new(1, -row.tagWidth, 0, 0)
+	row.time.Size = UDim2.fromOffset(width, 16)
+	row.label.Size = UDim2.new(1, -(16 + row.tagWidth + width + 4), 0, 16)
 end
 
 -- Live effects -----------------------------------------------------------------------------------
@@ -481,19 +728,10 @@ function Progress:_tick()
 	if self.banner then
 		self.banner:tick()
 	end
-	for i, s in ipairs(snap.steps or {}) do
-		if tostring(s.status) == "running" then
-			local row = self.rows[i]
-			if row and row.frame.Visible then
-				local elapsed = self:_elapsed(s)
-				row.time.Text = Model.elapsedText(elapsed, tonumber(s.timeoutMs))
-				local f, warn = Model.budget(elapsed, tonumber(s.timeoutMs))
-				row.budget.Size = UDim2.fromScale(f, 1)
-				row.budget.BackgroundColor3 = if warn then C.warn else C.running
-				row.time.TextColor3 = if warn then C.warn else C.muted
-			end
-		end
+	for row, s in pairs(self.live) do
+		self:_clock(row, s)
 	end
+	self:_subtitle()
 end
 
 function Progress:_startHeartbeat()
@@ -525,46 +763,22 @@ end
 
 -- Rendering --------------------------------------------------------------------------------------
 
-function Progress:_renderStep(order: number, i: number, s, mine: string?, running: boolean)
-	local st = tostring(s.status)
-	local isMine = mine ~= nil and s.target == mine
-	local row = self:_row(i)
-	row.frame.Visible = true
-	row.frame.LayoutOrder = order
-	row.frame.BackgroundTransparency = if st == "running" then 0.88 elseif isMine then 0.96 else 1
-	row.label.Text = tostring(s.display or s.id)
-	row.label.TextColor3 = if st == "pending" or st == "skipped" or st == "cancelled" then C.muted else C.text
-	row.label.Font = if st == "running" then Enum.Font.GothamMedium else Enum.Font.Gotham
-	row.tag.Text = if isMine then "YOU" else Model.tag(tostring(s.target))
-	row.tag.TextColor3 = if isMine or st == "running" then C.running else C.muted
-	local dotColor = C[st] or C.muted
-	row.dot.BackgroundColor3 = dotColor
-	row.dot.BackgroundTransparency = if st == "pending" then 1 else 0
-	row.dotStroke.Color = dotColor
-	if st == "running" then
-		row.time.Text = Model.elapsedText(self:_elapsed(s), tonumber(s.timeoutMs))
-		row.time.TextColor3 = C.muted
-		row.budgetTrack.Visible = true
-		local f = Model.budget(self:_elapsed(s), tonumber(s.timeoutMs))
-		row.budget.Size = UDim2.fromScale(f, 1)
-		row.budget.BackgroundColor3 = C.running
-	else
-		row.budgetTrack.Visible = false
-		row.time.Text = if s.durationMs ~= nil and (st == "passed" or st == "failed")
-			then Model.fmtSeconds(tonumber(s.durationMs) or 0)
-			else ""
-		row.time.TextColor3 = C.muted
+--- "Step 239 of 370 · 4m 12s"
+function Progress:_subtitle()
+	local snap = self.snapshot
+	local total = tonumber(snap.total) or #(snap.steps or {})
+	local finished = tonumber(snap.finished) or 0
+	local running = snap.status == "running"
+	local parts =
+		{ if running then `Step {math.min(finished + 1, total)} of {total}` else `{finished} of {total} steps` }
+	local elapsed = tonumber(snap.elapsedMs)
+	if elapsed then
+		if running then
+			elapsed += (os.clock() - self.receivedAt) * 1000
+		end
+		table.insert(parts, Model.fmtDuration(elapsed))
 	end
-	-- the time is right-aligned in a monospaced font and grows to the left, towards the label
-	row.label.Size = UDim2.new(1, -(72 + math.max(38, #row.time.Text * 6)), 0, 16)
-	row.reason.Position = UDim2.fromOffset(16, if st == "running" then 22 else 18)
-	row.reason.Text = if st == "failed" and s.reason then tostring(s.reason) else ""
-	row.reason.Visible = row.reason.Text ~= ""
-	if st == "running" and running then
-		self:_pulse(row.dot, C.running)
-	elseif self.pulseTarget == row.dot then
-		self:_pulse(nil)
-	end
+	self.subtitle.Text = table.concat(parts, " · ")
 end
 
 function Progress:_render()
@@ -573,107 +787,37 @@ function Progress:_render()
 		return
 	end
 	local steps = type(snap.steps) == "table" and snap.steps or {}
-	local mine = self.mine
 	local status = tostring(snap.status or "running")
-	local fold = mine ~= nil and not self.showAll
-	self.scopeButton.Visible = mine ~= nil
-	self.scopeButton.Text = if self.showAll then "ALL" else "MINE"
-	self.scopeButton.TextColor3 = if self.showAll then C.text else C.running
+	local rows = Model.timeline(steps, status, self.mine, self.open)
+	self.used, self.live = {}, {}
+	self:_draw(self.list, rows, true)
+	for key, row in pairs(self.rows) do
+		if not self.used[key] then
+			row.frame.Visible = false
+		end
+	end
 
-	local rows = Model.group(steps, if fold then mine else nil)
-	self._autoExpanded = {}
-	local order = 0
-	local shownSteps, shownGroups = {}, {}
-	local current = nil
-	local pulsed = false
+	-- the dot of one running step pulses
+	local pulsing = nil
+	for row in pairs(self.live) do
+		if row.dot and (pulsing == nil or row.dot == self.pulseTarget) then
+			pulsing = row.dot
+		end
+	end
+	if pulsing ~= self.pulseTarget then
+		self:_pulse(pulsing)
+	end
+
+	-- Keep the current step in view in a low panel, unless the person looks at something else.
 	for _, r in ipairs(rows) do
-		order += 1
-		if r.kind == "step" then
-			shownSteps[r.index] = true
-			self:_renderStep(order, r.index, r.step, mine, not pulsed)
-			local st = tostring(r.step.status)
-			if st == "running" then
-				pulsed = true
-			end
-			if current == nil and (st == "running" or st == "failed") then
-				current = r.index
-			end
-		else
-			local g = r
-			self._autoExpanded[g.key] = g.autoExpand
-			local expanded = self.expanded[g.key]
-			if expanded == nil then
-				expanded = g.autoExpand
-			end
-			shownGroups[g.key] = true
-			local row = self:_groupRow(g.key)
-			row.frame.Visible = true
-			row.frame.LayoutOrder = order
-			row.chevron.Text = if expanded then "▾" else "▸"
-			row.label.Text = Model.groupLabel(g)
-			local color = C[g.status] or C.muted
-			row.dot.BackgroundColor3 = color
-			row.dot.BackgroundTransparency = if g.status == "pending" then 1 else 0
-			row.dotStroke.Color = color
-			row.label.TextColor3 = if g.status == "running" then C.text else C.muted
-			if expanded then
-				for k, s in ipairs(g.steps) do
-					order += 1
-					local idx = g.first + k - 1
-					shownSteps[idx] = true
-					self:_renderStep(order, idx, s, mine, not pulsed)
-					local st = tostring(s.status)
-					if st == "running" then
-						pulsed = true
-					end
-					if current == nil and (st == "running" or st == "failed") then
-						current = idx
-					end
-				end
-			elseif g.status == "running" and not pulsed then
-				self:_pulse(row.dot, C.running)
-				pulsed = true
-			end
-			if current == nil and (g.status == "running" or g.status == "failed") then
-				current = g.first
-			end
-		end
-	end
-	for i, row in pairs(self.rows) do
-		if not shownSteps[i] then
-			row.frame.Visible = false
-		end
-	end
-	for key, row in pairs(self.groups) do
-		if not shownGroups[key] then
-			row.frame.Visible = false
-		end
-	end
-	if not pulsed then
-		self:_pulse(nil)
-	end
-
-	-- keep the current (or first failed) step in view
-	if current then
-		local target = (self.rows[current] and self.rows[current].frame.Visible) and self.rows[current].frame or nil
-		if not target then
-			for key, row in pairs(self.groups) do
-				local g = nil
-				for _, r in ipairs(rows) do
-					if r.kind == "group" and r.key == key then
-						g = r
-					end
-				end
-				if g and current >= g.first and current <= g.last and row.frame.Visible then
-					target = row.frame
-				end
-			end
-		end
-		if target then
+		if r.focus and r.key ~= self.focus and os.clock() - self.touchedAt > HANDS_OFF then
+			self.focus = r.key
+			local frame = self.rows[r.key].frame
 			Env.task().defer(function()
 				local list = self.list
-				local y = target.AbsolutePosition.Y - list.AbsolutePosition.Y + list.CanvasPosition.Y
-				list.CanvasPosition = Vector2.new(0, math.max(0, y - list.AbsoluteSize.Y / 3))
+				local y = frame.AbsolutePosition.Y - list.AbsolutePosition.Y + list.CanvasPosition.Y
+				local spare = math.max(0, list.AbsoluteSize.Y - frame.AbsoluteSize.Y)
+				list.CanvasPosition = Vector2.new(0, math.max(0, y - math.min(56, spare)))
 			end)
 		end
 	end
@@ -690,15 +834,26 @@ function Progress:_renderPause(pause: any?, mine: string?, answer: PauseCard.Ans
 	if pause and self.autoOpen and pause.stepId ~= self.pauseCard.key then
 		self.widget.Enabled = true -- the run needs an answer, even when the widget was closed before
 	end
-	self.pauseCard:set(pause, mine, answer)
+	local about = if pause and self.snapshot then Model.noteOf(self.snapshot.steps or {}, pause.stepId) else nil
+	self.pauseCard:set(pause, mine, answer, about)
 	self:_layout()
 	local banner = if pause then Model.pauseView(pause, mine).banner else false
 	if banner and not self.banner then
 		self.banner = PauseCard.banner()
 	end
 	if self.banner then
-		self.banner:set(if banner then pause else nil, mine, answer)
+		self.banner:set(if banner then pause else nil, mine, answer, about)
 	end
+end
+
+--- Forget the rows of the last run.
+function Progress:_clear()
+	self:_pulse(nil)
+	for _, row in pairs(self.rows) do
+		row.frame:Destroy()
+	end
+	self.rows, self.live, self.open = {}, {}, {}
+	self.focus, self.touchedAt = nil, -math.huge
 end
 
 --- Open the widget as soon as a test session launches, before the daemon has a run to report.
@@ -706,21 +861,13 @@ end
 function Progress:starting(sessionId: string?, detail: string?)
 	self.runId = nil
 	self.snapshot = nil
-	self.expanded = {}
+	self:_clear()
 	self:_stopHeartbeat()
-	self:_pulse(nil)
+	self.note.body.Text = ""
 	self:_renderPause(nil)
-	for _, row in pairs(self.rows) do
-		row.frame.Visible = false
-	end
-	for _, row in pairs(self.groups) do
-		row.frame.Visible = false
-	end
-	self.scopeButton.Visible = false
 	self.title.Text = "Starting session"
 	self:_layout()
 	self.subtitle.Text = (if sessionId then sessionId else "Test session") .. (if detail then ` · {detail}` else "")
-	self.summary.Text = ""
 	self.pill.Text = "Starting"
 	self.pill.TextColor3, self.pill.BackgroundColor3 = C.running, C.running
 	self:_pillPulse(true, C.running)
@@ -741,7 +888,7 @@ function Progress:update(snap: any, mine: string?, answer: PauseCard.Answer?)
 
 	if snap.runId ~= self.runId then
 		self.runId = snap.runId
-		self.expanded = {} -- user choices are per run
+		self:_clear()
 		if self.autoOpen then
 			self.widget.Enabled = true -- surface each new run; closing it mid-run sticks
 		end
@@ -751,6 +898,13 @@ function Progress:update(snap: any, mine: string?, answer: PauseCard.Answer?)
 	self.mine = mine
 
 	self.title.Text = tostring(snap.name or "playtest")
+	self.brandText = if mine then `YOU ARE {Model.tag(mine)}` else "STAGEHAND"
+	local note, failed = Model.currentNote(steps, status, mine)
+	local noteColor = if failed then C.failed else C.running
+	self.note.body.Text = note or ""
+	self.note.caption.Text = if failed then "FAILED WHILE TESTING" else "TESTING"
+	self.note.caption.TextColor3, self.note.accent.BackgroundColor3 = noteColor, noteColor
+	self.note.frame.BackgroundColor3 = C.bg:Lerp(noteColor, 0.16)
 	local pause = if status == "running" and type(snap.pause) == "table" then snap.pause else nil
 	self:_renderPause(pause, mine, answer)
 	if pause then
@@ -761,30 +915,7 @@ function Progress:update(snap: any, mine: string?, answer: PauseCard.Answer?)
 	self:_pillPulse(status == "running", color)
 	self.bar.BackgroundColor3 = color
 	self.bar.Size = UDim2.fromScale(if total > 0 then finished / total else 0, 1)
-	local runningStep = nil
-	for _, s in ipairs(steps) do
-		if tostring(s.status) == "running" then
-			runningStep = s
-			break
-		end
-	end
-	if status == "running" then
-		self.subtitle.Text = `Step {math.min(finished + 1, total)} of {total}`
-			.. (if runningStep then ` · {tostring(runningStep.display or runningStep.id)}` else "")
-	else
-		self.subtitle.Text = `{finished} of {total} steps`
-	end
-	if mine then
-		self.subtitle.Text ..= ` · you are {Model.tag(mine)}`
-	end
-
-	local parts = {}
-	for _, e in ipairs(Model.summarize(steps)) do
-		local c = if e.failed then C.failed elseif e.done == e.total then C.passed else C.text
-		table.insert(parts, `<font color="#{hex(c)}">{e.tag} {e.done}/{e.total}</font>`)
-	end
-	self.summary.Text = table.concat(parts, "   ")
-
+	self:_subtitle()
 	self:_render()
 end
 

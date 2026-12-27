@@ -75,15 +75,19 @@ function walkList(list: unknown[], base: PathPart[], out: Array<Diagnostic & { p
 
 function walkStep(step: unknown, parts: PathPart[], out: Array<Diagnostic & { parts: PathPart[] }>, c: Compiled) {
   if (!step || typeof step !== "object" || Array.isArray(step)) {
-    out.push(diag(parts, "a step must be a map with one verb key (do | wait | expect | lua | pause | parallel | each | use)"));
+    out.push(diag(parts, "a step must be a map with one verb key (do | wait | expect | lua | pause | parallel | each | use), or a note"));
     return;
   }
   const s = step as Step;
   const verbs = VERBS.filter((v) => v in s);
   if (verbs.length === 0) {
     out.push(
-      diag(parts, `step has no verb; use exactly one of do | wait | expect | lua | pause | parallel | each | use (keys: ${Object.keys(s).join(", ")})`),
+      diag(parts, `step has no verb; use exactly one of do | wait | expect | lua | pause | parallel | each | use | note (keys: ${Object.keys(s).join(", ")})`),
     );
+    return;
+  }
+  if (verbs.length > 1 && verbs.includes("note")) {
+    out.push(diag([...parts, "note"], "a note is an item of its own; write `- note: …` above the steps that it describes (a param named note goes under `with: { note: … }`)"));
     return;
   }
   if (verbs.length > 1) {
@@ -114,6 +118,7 @@ const MODIFIER_HINT: Record<string, string> = {
   parallel: "parallel steps accept only: parallel, soft, label, if (put `as` on the inner steps)",
   each: "each steps accept only: each, soft, label, if",
   use: "use steps accept only: use, as, vars, soft, label, if",
+  note: "a note has no other keys",
 };
 
 function convert(errors: AjvError[], base: PathPart[], verb?: string): Array<Diagnostic & { parts: PathPart[] }> {

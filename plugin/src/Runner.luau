@@ -101,6 +101,8 @@ function Runner:_ctx(seg, step, vars)
 		actor = step.actor,
 		budget = (tonumber(step.timeoutMs) or 10000) / 1000,
 		cancelSignal = seg.cancelSignal,
+		failOnError = seg.failOnError,
+		ignoreErrors = seg.ignoreErrors,
 		raw = nil,
 	}
 	ctx.cancelled = function()
@@ -353,6 +355,8 @@ function Runner:runSegment(params: any): any
 		cancelled = false,
 		cancelSignal = Signal.new(),
 		actors = params.actors, -- {name → playerIndex}; always sent by the daemon (protocol.md run_segment)
+		failOnError = params.failOnError, -- "any" only; which errors log.noErrors counts
+		ignoreErrors = params.ignoreErrors,
 	}
 	self.active[segId] = seg
 	if node.logCapture then

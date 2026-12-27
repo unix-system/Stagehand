@@ -12,112 +12,225 @@ local function step(id, target, status, extra)
 end
 
 describe("ProgressModel", function()
-	it("tags targets and summarizes per target", function()
+	-- one line per row, columns in braces: "earlier 5 | s6* | wait"
+	local function show(rows)
+		local out = {}
+		for _, r in ipairs(rows) do
+			local t = r.kind
+			if r.kind == "step" then
+				t = r.steps[1].id
+			elseif r.kind == "heading" then
+				t = "# " .. r.text .. (if r.folds then " (" .. r.status .. ")" else "")
+			elseif r.kind == "fold" then
+				t = "[" .. r.text .. "]"
+			elseif r.kind == "parallel" then
+				local cols = {}
+				for _, c in ipairs(r.columns) do
+					table.insert(cols, c.title .. ": " .. show(c.rows) .. (if c.waiting then " ~" .. c.waiting else ""))
+				end
+				t = "{" .. table.concat(cols, " || ") .. "}"
+			end
+			table.insert(out, t .. (if r.focus then "*" else ""))
+		end
+		return table.concat(out, " | ")
+	end
+	local function many(n, current)
+		local steps = {}
+		for i = 1, n do
+			local st = if i < current then "passed" elseif i == current then "running" else "pending"
+			table.insert(steps, step("steps." .. i, "server", st))
+		end
+		return steps
+	end
+
+	it("names who a step is about, not where it runs", function()
 		eq(PM.tag("client#2"), "P2")
-		eq(PM.tag("server"), "SERVER")
-		local sum = PM.summarize({
-			step("a", "server", "passed"),
-			step("b", "client#1", "failed"),
-			step("c", "client#1", "pending"),
-			step("d", "server", "running"),
-		})
-		eq(#sum, 2)
-		eq(sum[1].tag, "SERVER")
-		eq(sum[1].done, 1)
-		eq(sum[1].total, 2)
-		eq(sum[2].tag, "P1")
-		eq(sum[2].failed, true)
+		eq(PM.who(step("a", "server", "passed"), nil), "SERVER")
+		eq(PM.who(step("a", "server", "passed", { player = 1 }), "client#1"), "YOU")
+		eq(PM.who(step("a", "server", "passed", { player = 2 }), "client#1"), "P2")
+		eq(PM.who(step("a", "client#1", "passed"), "client#1"), "YOU")
+		eq(PM.who(step("a", "daemon", "passed"), nil), "")
 	end)
 
 	it("rolls statuses up", function()
-		eq(PM.rollup({ step("a", "server", "passed"), step("b", "server", "passed") }), "passed")
 		eq(PM.rollup({ step("a", "server", "passed"), step("b", "server", "running") }), "running")
-		eq(PM.rollup({ step("a", "server", "running"), step("b", "server", "failed") }), "failed")
-		eq(PM.rollup({ step("a", "server", "passed"), step("b", "server", "pending") }), "pending")
-		eq(PM.rollup({ step("a", "server", "skipped"), step("b", "server", "cancelled") }), "skipped")
+		eq(PM.rollup({ step("a", "server", "passed"), step("b", "server", "pending") }), "running")
+		eq(PM.rollup({ step("a", "server", "failed"), step("b", "server", "running") }), "failed")
+		eq(PM.rollup({ step("a", "server", "pending") }), "pending")
+		eq(PM.rollup({ step("a", "server", "passed"), step("b", "server", "skipped") }), "passed")
+		eq(PM.rollup({ step("a", "server", "skipped") }), "skipped")
 	end)
 
-	it("main window: no grouping", function()
-		local rows = PM.group({ step("a", "server", "passed"), step("b", "client#1", "passed") }, nil)
-		eq(#rows, 2)
-		eq(rows[1].kind, "step")
-		eq(rows[2].kind, "step")
+	it("timeline: the current step stays in the same place, the rest folds", function()
+		eq(
+			show(PM.timeline(many(40, 20), "running", nil)),
+			"[17 earlier steps] | steps.18 | steps.19 | steps.20* | steps.21 | steps.22 | steps.23 | steps.24 | "
+				.. "steps.25 | steps.26 | steps.27 | steps.28 | [12 more steps]"
+		)
+		for at = 5, 30 do
+			local rows = PM.timeline(many(40, at), "running", nil)
+			truthy(rows[4].focus, "the current step is always the fourth row")
+		end
+		eq(show(PM.timeline(many(3, 1), "running", nil)), "steps.1* | steps.2 | steps.3")
+		-- a single row is not worth folding
+		eq(show(PM.timeline(many(5, 4), "running", nil)), "steps.1 | steps.2 | steps.3 | steps.4* | steps.5")
+		-- between two steps nothing runs: the next one is current
+		local between = many(4, 3)
+		between[3].status = "pending"
+		eq(show(PM.timeline(between, "running", nil)), "steps.1 | steps.2 | steps.3* | steps.4")
 	end)
 
-	it("client window: consecutive other-target steps fold into groups; mine stay as rows", function()
+	it("timeline: a fold says what failed in it, and opens", function()
+		local steps = many(12, 10)
+		steps[2].status, steps[2].soft = "failed", true
+		local rows = PM.timeline(steps, "running", nil)
+		eq(rows[1].text, "7 earlier steps · 1 failed")
+		eq(rows[1].status, "failed")
+		rows = PM.timeline(steps, "running", nil, { [rows[1].key] = true })
+		eq(rows[1].open, true)
+		eq(#rows, 13)
+	end)
+
+	it("timeline: notes, setup and teardown head their sections", function()
 		local steps = {
-			step("s0", "client#1", "passed"),
-			step("s1", "server", "passed"),
-			step("s2", "client#1", "passed"), -- P1 (other)
-			step("s3", "server", "passed"),
-			step("s4", "client#2", "running"), -- mine
-			step("s5", "server", "pending"),
-			step("s6", "client#2", "pending"), -- mine
-			step("s7", "client#1", "pending"),
-			step("s8", "client#1", "pending"),
+			step("setup.0", "server", "passed"),
+			step("steps.1", "server", "passed", { note = "Guns make hostile" }),
+			step("steps.2", "server", "running", { note = "Guns make hostile" }),
+			step("steps.4", "server", "pending", { note = "Red stays calm" }),
+			step("teardown.0", "server", "pending"),
 		}
-		local rows = PM.group(steps, "client#2")
-		eq(#rows, 5)
-		eq(rows[1].kind, "group")
-		eq(#rows[1].steps, 4)
-		eq(rows[1].first, 1)
-		eq(rows[1].last, 4)
-		eq(table.concat(rows[1].targets, ","), "P1,SERVER")
-		eq(rows[1].status, "passed")
-		eq(rows[1].done, 4)
-		eq(rows[1].autoExpand, false)
-		eq(rows[2].kind, "step")
-		eq(rows[2].index, 5)
-		eq(rows[3].kind, "group")
-		eq(#rows[3].steps, 1)
-		eq(rows[3].status, "pending")
-		eq(rows[4].kind, "step")
-		eq(rows[5].kind, "group")
-		eq(#rows[5].steps, 2)
-		eq(rows[5].key, "8")
+		eq(
+			show(PM.timeline(steps, "running", nil)),
+			"[1 earlier step] | steps.1 | steps.2* | # Red stays calm | steps.4 | # Cleaning up | teardown.0",
+			"the card shows the current note, so its heading and what is before it fold"
+		)
+		eq(
+			show(PM.timeline({ steps[1], step("steps.0", "server", "running") }, "running", nil)),
+			"# Setting up | setup.0 | # Next steps | steps.0*"
+		)
 	end)
 
-	it("auto-expands the group with the running step, or the first failed one", function()
-		local rows = PM.group({
-			step("s0", "server", "passed"),
-			step("s1", "server", "running"),
-			step("s2", "client#2", "pending"),
-			step("s3", "server", "pending"),
-		}, "client#2")
-		eq(rows[1].autoExpand, true)
-		eq(rows[1].current.id, "s1")
-		eq(rows[1].status, "running")
-		eq(rows[3].autoExpand, false)
-		truthy(PM.groupLabel(rows[1]):find("2 steps on SERVER · running: s1", 1, true), PM.groupLabel(rows[1]))
-		eq(PM.groupLabel(rows[3]), "1 step on SERVER")
-
-		local failed = PM.group({
-			step("a", "server", "failed", { reason = "boom" }),
-			step("b", "server", "skipped"),
-			step("c", "client#1", "skipped"),
-			step("d", "server", "skipped"),
-		}, "client#1")
-		eq(failed[1].autoExpand, true)
-		eq(failed[1].status, "failed")
-		eq(failed[1].current.id, "a")
-		eq(failed[3].autoExpand, false)
-		eq(failed[3].status, "skipped")
-		eq(PM.groupLabel(failed[1]), "2 steps on SERVER · failed: a")
+	it("timeline: branches that run together stand side by side and wait for each other", function()
+		local steps = {
+			step("steps.0", "server", "passed"),
+			step("steps.1.parallel.0.0", "server", "passed", { player = 1 }),
+			step("steps.1.parallel.0.1", "client#1", "passed"),
+			step("steps.1.parallel.1.0", "server", "running"),
+			step("steps.1.parallel.1.1", "server", "pending"),
+			step("steps.2", "server", "pending"),
+		}
+		eq(
+			show(PM.timeline(steps, "running", "client#1")),
+			"steps.0 | {YOU: steps.1.parallel.0.0 | steps.1.parallel.0.1* ~waiting for SERVER || "
+				.. "SERVER: steps.1.parallel.1.0* | steps.1.parallel.1.1}* | steps.2"
+		)
+		-- a parallel step with one branch is a plain list
+		eq(
+			show(PM.timeline({ steps[2], steps[3], steps[6] }, "running", nil)),
+			"steps.1.parallel.0.0 | steps.1.parallel.0.1 | steps.2*"
+		)
 	end)
 
-	it("formats elapsed time and budget", function()
+	it("timeline: long branches fold on their own, and their notes stand in their column", function()
+		local steps = {}
+		for b = 0, 1 do
+			for i = 0, 9 do
+				local st = if i < 4 then "passed" elseif i == 4 then "running" else "pending"
+				table.insert(steps, step(`steps.0.parallel.{b}.{i}`, "server", st, { player = b + 1, note = "N" .. b }))
+			end
+		end
+		local rows = PM.timeline(steps, "running", nil)
+		eq(#rows, 1, "no heading above the block")
+		eq(
+			show(rows[1].columns[1].rows),
+			"[3 earlier steps] | steps.0.parallel.0.3 | steps.0.parallel.0.4* | steps.0.parallel.0.5 | "
+				.. "steps.0.parallel.0.6 | steps.0.parallel.0.7 | [2 more steps]"
+		)
+		eq(show(rows[1].columns[2].rows):sub(1, 17), "[3 earlier steps]")
+		for _, s in ipairs(steps) do
+			s.note = "Both"
+		end
+		eq(#PM.timeline(steps, "running", nil), 1, "the card above the list shows the note of the current section")
+		table.insert(steps, 1, step("setup.0", "server", "passed"))
+		steps[1].status = "running"
+		eq(PM.timeline(steps, "running", nil)[3].text, "Both", "a shared note stands above the block")
+	end)
+
+	it("timeline: after the run, one row per section and what failed", function()
+		local steps = {
+			step("setup.0", "server", "passed"),
+			step("steps.1", "server", "passed", { note = "A" }),
+			step("steps.2", "server", "passed", { note = "A" }),
+			step("steps.4", "server", "failed", { note = "B" }),
+			step("steps.5", "server", "skipped", { note = "B" }),
+			step("steps.7", "server", "skipped", { note = "C" }),
+		}
+		local rows = PM.timeline(steps, "failed", nil)
+		eq(show(rows), "# Setting up (passed) | # A (passed) | # B (failed) | steps.4* | # C (skipped)")
+		eq(
+			show(PM.timeline(steps, "failed", nil, { [rows[2].key] = true })):sub(1, 66),
+			"# Setting up (passed) | # A (passed) | steps.1 | steps.2 | # B (fa"
+		)
+		local plain = many(30, 31)
+		eq(show(PM.timeline(plain, "passed", nil)), "[27 earlier steps] | steps.28 | steps.29 | steps.30*")
+	end)
+
+	it("currentNote: the running section, the player's own branch first, or the one that failed", function()
+		local steps = {
+			step("a", "server", "passed", { note = "A" }),
+			step("b", "server", "running", { note = "B", player = 1 }),
+			step("c", "server", "running", { note = "C", player = 2 }),
+			step("d", "server", "pending", { note = "D" }),
+		}
+		eq(PM.currentNote(steps, "running", nil), "B")
+		eq(PM.currentNote(steps, "running", "client#2"), "C")
+		steps[2].status, steps[3].status = "passed", "passed"
+		eq(PM.currentNote(steps, "running", nil), "D", "between sections: the next one")
+		steps[4].status = "passed"
+		eq(PM.currentNote(steps, "passed", nil), nil)
+		steps[1].status = "failed"
+		local note, failed = PM.currentNote(steps, "failed", nil)
+		eq(note, "A")
+		eq(failed, true)
+		steps[1].soft = true
+		eq(PM.currentNote(steps, "passed", nil), nil, "a soft failure does not fail the test")
+		eq(PM.noteOf(steps, "c"), "C")
+	end)
+
+	it("timed waits: a line of their own that counts down", function()
+		local s = step("steps.0", "server", "pending", { waitMs = 8000 })
+		eq(PM.timeline({ s }, "running", nil)[1].kind, "wait")
+		eq(PM.waitText(s), "waiting… (8s)")
+		s.status = "running"
+		eq(PM.waitText(s, 2500), "waiting… (6s)")
+		eq(PM.waitText(s, 9000), "waiting… (0s)")
+		s.status = "passed"
+		eq(PM.waitText(s), "waited 8s")
+		s.waitLabel = "Let the round start"
+		eq(PM.waitText(s), "Let the round start (8s)")
+		s.status, s.waitMs = "pending", 500
+		eq(PM.waitText(s), "Let the round start… (0.5s)")
+		eq(PM.waitText(step("x", "server", "pending", { waitMs = 0 })), "waiting…", "a length from a variable")
+		s.status = "failed"
+		eq(PM.timeline({ s }, "failed", nil)[1].kind, "step", "a failure needs room for its reason")
+	end)
+
+	it("times: short steps show none, and the limit shows when it comes close", function()
 		eq(PM.fmtSeconds(2400), "2.4s")
 		eq(PM.fmtSeconds(65000), "1m 05s")
-		eq(PM.elapsedText(2400, 10000), "2.4s / 10.0s")
-		eq(PM.elapsedText(300, nil), "0.3s")
-		local f, warn = PM.budget(5000, 10000)
-		eq(f, 0.5)
-		eq(warn, false)
-		local f2, warn2 = PM.budget(9000, 10000)
-		eq(f2, 0.9)
-		eq(warn2, true)
-		local f3 = PM.budget(1, nil)
-		eq(f3, 0)
+		eq(PM.fmtDuration(42900), "42s")
+		eq(PM.fmtDuration(252000), "4m 12s")
+		local s = step("a", "server", "running", { timeoutMs = 10000 })
+		eq(PM.timeText(s, 400), "")
+		eq(PM.timeText(s, 2400), "2.4s")
+		eq(PM.timeText(s, 8100), "8.1s / 10.0s")
+		eq(PM.timeText(s, 8100, true), "8.1s")
+		eq(PM.timeText(step("a", "server", "passed", { durationMs = 40 })), "")
+		eq(PM.timeText(step("a", "server", "passed", { durationMs = 1240 })), "1.2s")
+		local f, warn = PM.budget(8000, 10000)
+		eq(f, 0.8)
+		eq(warn, true)
+		eq((PM.budget(100, nil)), 0)
 	end)
 
 	it("pause: whose turn it is, and where the banner goes", function()
@@ -150,15 +263,15 @@ describe("ProgressModel", function()
 	it("layout: a low panel keeps the steps in view, and a pause comes first", function()
 		local tall = PM.layout(440, nil)
 		eq(tall.header, "full")
-		eq(tall.listTop, 96)
+		eq(tall.listTop, 80)
 		local low = PM.layout(100, nil)
 		eq(low.header, "line")
 		eq(low.listTop, 32)
 		local roomy = PM.layout(440, 180)
 		eq(roomy.header, "full")
-		eq(roomy.top, 96)
+		eq(roomy.top, 80)
 		eq(roomy.cardHeight, 180)
-		eq(roomy.listTop, 284)
+		eq(roomy.listTop, 268)
 		eq(PM.layout(230, 180).header, "line")
 		local tight = PM.layout(100, 180)
 		eq(tight.header, "none")
@@ -166,5 +279,19 @@ describe("ProgressModel", function()
 		eq(tight.cardHeight, 100, "the card scrolls in what there is")
 		eq(PM.tightCard(100), true)
 		eq(PM.tightCard(440), false)
+	end)
+
+	it("layout: the note comes before the steps when there is little room", function()
+		local tall = PM.layout(440, nil, 60)
+		eq(tall.header, "full")
+		eq(tall.noteHeight, 60)
+		eq(tall.listTop, 148)
+		local low = PM.layout(180, nil, 60)
+		eq(low.header, "line")
+		eq(low.noteHeight, 60)
+		eq(low.listTop, 100)
+		eq(PM.layout(100, nil, 60).noteHeight, 36, "one step row stays")
+		eq(PM.layout(80, nil, 60).noteHeight, 48, "no room for both: the note")
+		eq(PM.layout(440, 180, 60).noteHeight, 0, "the pause card shows it itself")
 	end)
 end)

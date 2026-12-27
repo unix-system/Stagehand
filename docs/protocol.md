@@ -204,13 +204,15 @@ Each client has its own widget. The snapshot has this format:
 ```json
 {
   "runId": "r_…", "name": "smoke-play", "status": "running",
-  "total": 11, "finished": 4,
+  "elapsedMs": 6400, "total": 11, "finished": 4,
   "steps": [
-    { "id": "steps.0", "display": "wait character.alive as p1", "target": "server", "status": "passed",
-      "verb": "wait", "soft": false, "timeoutMs": 10000, "durationMs": 1204 },
-    { "id": "steps.4", "display": "spawn via menu", "target": "client#1", "status": "running",
-      "verb": "do", "soft": false, "timeoutMs": 10000, "elapsedMs": 2400 },
-    { "id": "steps.5", "display": "expect character.health as p1 on client", "target": "client#1",
+    { "id": "steps.0", "display": "Wait until the character is alive", "target": "server", "player": 1,
+      "status": "passed", "verb": "wait", "soft": false, "timeoutMs": 10000, "durationMs": 1204 },
+    { "id": "steps.4", "display": "spawn via menu", "target": "client#1", "player": 1, "status": "running",
+      "verb": "do", "soft": false, "timeoutMs": 10000, "note": "The menu can spawn a player", "elapsedMs": 2400 },
+    { "id": "steps.5", "display": "Wait 8s", "target": "server", "status": "pending", "verb": "do",
+      "soft": false, "timeoutMs": 10000, "note": "The menu can spawn a player", "waitMs": 8000 },
+    { "id": "steps.6", "display": "Check that health is 100", "target": "client#1", "player": 1,
       "status": "failed", "verb": "expect", "soft": false, "timeoutMs": 3000, "durationMs": 3002,
       "reason": "condition character.health not true within 3s" }
   ]
@@ -220,8 +222,13 @@ Each client has its own widget. The snapshot has this format:
 Run `status` values are `running`, `passed`, `failed`, `cancelled`, and `error`.
 Step values are `pending`, `running`, `passed`, `failed`, `skipped`, and `cancelled`.
 The `target` is `server`, `client#N`, `edit`, or `daemon`.
-The widget groups client results by target. A client marks its own steps and groups consecutive steps on other targets.
-The `elapsedMs` field gives elapsed time at the snapshot. The widget continues timing locally, without clock synchronization.
+The `display` field is the step's label. Without a label, it is a plain-English title that the daemon writes.
+The `player` field is the index of the player that the step is about. A step that is about no player does not have it.
+The `note` field is the text of the [note](spec.md#notes) above the step.
+The `waitMs` field marks a timed wait and gives its length, or 0 if a variable sets the length. Its label is in `waitLabel`.
+Steps of one `parallel` block have the block's ID, `.parallel.`, and the branch number at the start of their ID.
+The widget uses this to show the branches side by side.
+The `elapsedMs` fields give elapsed time at the snapshot. The widget continues timing locally, without clock synchronization.
 The `timeoutMs` field gives the time limit. The `durationMs` field gives the final duration.
 Older fields retain their meanings. Plugins ignore unknown fields.
 
@@ -329,6 +336,8 @@ The daemon's combined log collection for `scope: all` also applies to one run.
 | `vars` | object | the run's vars at dispatch time |
 | `actors` | object | **always sent**: the run's full actor map, name → playerIndex (`p1..pN` plus spec aliases). Nodes use it to resolve selectors naming an actor other than the step's own (`@red.character` in a step `as: blue`); unknown names fall back to `pN` parsing |
 | `steps` | WireStep[] | |
+| `failOnError` | `"any"`? | sent only if the test sets `failOnError: any`. A `log.noErrors` on the node then counts errors of all origins |
+| `ignoreErrors` | string[]? | sent only if the test has `ignoreErrors`. A `log.noErrors` on the node does not count errors that match |
 
 ### Daemon-evaluated steps
 
@@ -419,7 +428,7 @@ The response acknowledges the sequence number, for example `{ "ack": 103 }`. The
 | `step.passed` | node | `…stepId`, `durationMs`, `value?` |
 | `step.failed` | node | `…stepId`, `durationMs`, `reason` (string), `expected` (any), `actual` (any), `error` (ErrorObject) |
 | `step.skipped` | node or daemon | `…stepId`, `reason: "if" \| "aborted"` |
-| `log` | node (`LogService.MessageOut`) | `level: "info" \| "warn" \| "error"`, `message`, `node` (nodeId), `stepId \| null` |
+| `log` | node (`LogService.MessageOut`) | `level: "info" \| "warn" \| "error"`, `message`, `node` (nodeId), `stepId \| null`, `origin?: "script" \| "plugin" \| "engine"` (errors only, see below). The daemon adds `ignored: true` to an error that cannot fail the run |
 | `pause.response` | edit or client node, when the user answers a pause | `runId`, `stepId`, `action: "continue" \| "problem" \| "stop"`, `note?` (string) |
 | `run.started` / `run.finished`, `step.cancelled` | daemon only (never in HTTP messages; forwarded to MCP) | `runId`, `status?` |
 | `run.paused` | daemon only | `runId`, and the fields of the `pause` object above |
@@ -436,8 +445,27 @@ Removal rejects their active commands. An active `run_segment` fails its step wi
 The next run starts a new session.
 
 `MessageOutput` → level: `MessageOutput`/`MessageInfo` → `info`, `MessageWarning` → `warn`, `MessageError` → `error`.
-With `failOnError: true` the daemon fails the active step on any `log` with `level:"error"` from any node in the session
-(error code `ACTION_ERROR`, `expected: {errors: 0}`); an error logged while no step is active fails the run.
+
+The `origin` of an error tells who caused it:
+
+| `origin` | Source |
+|---|---|
+| `script` | a script of the game, or the `lua` code of a test |
+| `plugin` | a plugin, a Studio tool, or a CoreScript |
+| `engine` | all other sources: asset loading, uploads, physics, services |
+
+`MessageOut` does not give the origin. The node also listens to `ScriptContext.Error`.
+This event occurs for each unhandled script error, immediately before the `MessageOut` line with the same text.
+It does not occur for engine errors.
+Some script errors do not cause this event: syntax errors, `TestService:Error`, and `Logger:Error`.
+The node finds these errors by their text, their context table, or their logger path in the log history.
+A node that cannot listen to `ScriptContext.Error` sends no `origin`.
+The daemon then uses the text: known asset errors are `engine`, and all errors that it does not know are `script`.
+
+With `failOnError: true` the daemon fails the active step on a `log` with `level:"error"` and `origin:"script"` from any node
+in the session (error code `ACTION_ERROR`, `expected: {errors: 0}`). Such an error while no step is active fails the run.
+With `failOnError: "any"` the origin has no effect: each error fails the step.
+Errors that match `ignoreErrors` never fail a step. Warnings never fail a step.
 
 ## Health
 

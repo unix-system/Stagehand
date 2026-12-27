@@ -1,4 +1,5 @@
 // Daemon-side evaluation of log.* conditions (scope "all") over captured log events.
+import type { LogOrigin } from "../broker/protocol.js";
 import type { LogRecord } from "./types.js";
 
 const CLASSES: Record<string, string> = {
@@ -81,6 +82,30 @@ export function compileIgnore(patterns: string[]): RegExp[] {
       return new RegExp(p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
     }
   });
+}
+
+const PLUGIN_PATH = /^(?:cloud_\d|user_|builtin_|sabuiltin_|CoreGui\.|CorePackages\.)[^\n]*?:\d+: /;
+const SCRIPT_LINE = /^[^\n]*?[\w)\]]:\d+: /;
+const ASSET_ERROR =
+  /rbxasset(?:id|temp)?:\/\/|assetdelivery\.roblox\.com|\basset id \d+|\bAssetUpload\b|^Unable to (?:load|generate) .*(?:ColorMap|NormalMap|RoughnessMap|MetalnessMap|textures)/;
+
+/**
+ * Origin of an error from a plugin that does not send one (older than the daemon, or a DataModel without
+ * ScriptContext.Error). Only well-known asset errors count as the engine's, so no game error gets lost.
+ */
+export function guessOrigin(message: string): LogOrigin {
+  if (PLUGIN_PATH.test(message)) return "plugin";
+  if (SCRIPT_LINE.test(message)) return "script";
+  return ASSET_ERROR.test(message) ? "engine" : "script";
+}
+
+export function countLogs(logs: LogRecord[]): { info: number; warn: number; error: number; ignored: number } {
+  const counts = { info: 0, warn: 0, error: 0, ignored: 0 };
+  for (const l of logs) {
+    counts[l.level]++;
+    if (l.ignored) counts.ignored++;
+  }
+  return counts;
 }
 
 export interface LogEvalResult {

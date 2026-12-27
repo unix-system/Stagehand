@@ -445,6 +445,45 @@ describe("validation errors", () => {
     expect(errorsOf(s([{ pause: "x", until: { wait: "character.alive", timeout: "5s" } }])).join()).toMatch(/timeout is not allowed inside until/);
     expect(errorsOf(s([{ pause: "x", do: "character.jump" }])).join()).toMatch(/more than one verb/);
   });
+  it("a note covers the steps below it, at every depth, and is no step itself", () => {
+    const jump = { do: "character.jump", as: "p1" };
+    const v = validateInput(
+      {
+        ...s([jump, { note: "Jumping" }, jump, { parallel: [jump, [{ note: "In the branch" }, jump]] }, { each: { actors: ["p1"], steps: [jump] } }, { use: "hop" }, { note: "Waiting" }, { wait: "8s" }]),
+        fragments: { hop: [jump, { note: "Hopping" }, jump] },
+        teardown: [jump],
+      },
+      Catalog.load(),
+    );
+    expect(v.errors).toEqual([]);
+    expect(v.warnings).toEqual([]);
+    expect(v.plan!.allSteps.map((x) => [x.id, x.note])).toEqual([
+      ["steps.0", null],
+      ["steps.2", "Jumping"],
+      ["steps.3.parallel.0.0", "Jumping"],
+      ["steps.3.parallel.1.1", "In the branch"],
+      ["steps.4.each.p1.0", "Jumping"],
+      ["steps.5.use.hop.0", "Jumping"],
+      ["steps.5.use.hop.2", "Hopping"],
+      ["steps.7", "Waiting"],
+      ["teardown.0", null],
+    ]);
+    expect(v.plan!.allSteps.map((x) => x.waitMs)).toEqual([null, null, null, null, null, null, null, 8000, null]);
+  });
+  it("note misuse", () => {
+    const jump = { do: "character.jump", as: "p1" };
+    expect(errorsOf(s([{ ...jump, note: "x" }])).join()).toMatch(/steps\[0\]\.note: a note is an item of its own/);
+    expect(errorsOf(s([{ expect: "character.alive", as: "p1", note: "x" }])).join()).toMatch(/a param named note goes under `with/);
+    expect(errorsOf(s([{ note: "x", as: "p1" }, jump])).join()).toMatch(/a note has no other keys/);
+    expect(errorsOf(s([{ note: "" }, jump])).length).toBeGreaterThan(0);
+    expect(errorsOf(s([{ parallel: [{ note: "x" }, jump] }])).join()).toMatch(/write this branch as a list/);
+    expect(validateInput(s([jump, { note: "x" }]), Catalog.load()).warnings.join()).not.toBe("");
+    const long = Array.from({ length: 25 }, () => jump);
+    const advice = (steps: unknown[]) => validateInput(s(steps), Catalog.load()).warnings.map((d) => d.message).join();
+    expect(advice(long)).toMatch(/25 steps without a note/);
+    expect(advice(long.slice(1))).toBe("");
+    expect(advice([{ note: "Jumping" }, ...long])).toBe("");
+  });
   it("modifier misuse", () => {
     expect(errorsOf(s([{ do: "character.jump", within: "1s" }])).join()).toMatch(/within is only allowed on expect/);
     expect(errorsOf(s([{ do: "player.setTeam", on: "client", team: "Blue" }])).join()).toMatch(/cannot run on client/);

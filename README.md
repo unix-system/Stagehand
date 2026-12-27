@@ -35,6 +35,17 @@ steps:
 5. Try the example: `rojo build examples/place -o StagehandExample.rbxl`, open it in Studio, and point the
    daemon at `--root examples` to run the playtests in `examples/playtests/`.
 
+## Following a test
+
+Put a `note` above each part of a test. The Stagehand Progress panel shows it while that part runs:
+
+```yaml
+  - note: A gun makes a Blue player hostile
+  - { do: character.equipTool, as: p1, tool: Gun }
+```
+
+See [docs/spec.md](docs/spec.md#notes).
+
 ## Pausing for a person
 
 A `pause` step hands the game to you in the middle of a test, for example to try what the agent changed:

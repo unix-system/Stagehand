@@ -12,6 +12,7 @@ require("./Http.spec")
 require("./Mailbox.spec")
 require("./Motion.spec")
 require("./ProgressModel.spec")
+require("./LogCapture.spec")
 
 print(string.format("%d passed, %d failed", H.passed, H.failed))
 for _, f in ipairs(H.failures) do

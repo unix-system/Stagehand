@@ -3,7 +3,7 @@
 // StepRecord, RunEvent) and server/tools.ts (result text trailers).
 
 import type { LiveRun, LogLine, RunFailure, RunHistoryEntry, RunPause, RunStatus, StepStatus, StepView } from '../types'
-import { tag } from './format'
+import { isTerminal, tag } from './format'
 
 type Loose = Record<string, unknown>
 
@@ -61,9 +61,11 @@ function toStep(raw: unknown, now: number): StepView | null {
   const timeoutMs = num(s.timeoutMs) ?? 0
   return {
     id,
-    label: str(s.label) ?? str(s.display) ?? id,
+    label: str(s.label) ?? str(s.title) ?? str(s.display) ?? id,
+    note: str(s.note),
+    waitMs: num(s.waitMs),
     target,
-    tag: tag(target),
+    tag: num(s.player) === null ? tag(target) : `P${num(s.player)}`,
     verb: str(s.verb) ?? '',
     status,
     soft: s.soft === true,
@@ -180,6 +182,12 @@ export function applyEvents(live: LiveRun, raw: unknown, maxLogs: number): LiveR
 
 export function runningStep(live: LiveRun): StepView | null {
   return live.steps.find((s) => s.status === 'running') ?? null
+}
+
+/** What the run tests now (the note of the current section), or what it tested when it failed. */
+export function currentNote(live: LiveRun): string | null {
+  const at = isTerminal(live.status) ? firstFailedStep(live) : (runningStep(live) ?? live.steps.find((s) => s.status === 'pending'))
+  return at?.note ?? null
 }
 
 export function lastFinishedStep(live: LiveRun): StepView | null {

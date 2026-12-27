@@ -17,7 +17,7 @@ export interface StepOutcome {
   actual?: unknown;
   code?: string;
   delayMs?: number;
-  logs?: Array<{ level: "info" | "warn" | "error"; message: string }>;
+  logs?: Array<{ level: "info" | "warn" | "error"; message: string; origin?: "script" | "plugin" | "engine" }>;
 }
 
 export type StepImpl = (step: any, ctx: StepCtx) => StepOutcome | Promise<StepOutcome>;
@@ -231,7 +231,7 @@ export class FakeStudio {
           await new Promise((r) => setTimeout(r, 10));
         }
       }
-      for (const l of out.logs ?? []) await emit([{ type: "log", level: l.level, message: l.message, node: node.nodeId, stepId: raw.id }]);
+      for (const l of out.logs ?? []) await emit([{ type: "log", level: l.level, message: l.message, ...(l.origin ? { origin: l.origin } : {}), node: node.nodeId, stepId: raw.id }]);
       const durationMs = Date.now() - t0;
       if (cancelled) {
         const error = { code: "CANCELLED", message: "cancelled", stepId: raw.id };

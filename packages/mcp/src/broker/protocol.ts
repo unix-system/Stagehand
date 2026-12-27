@@ -179,7 +179,16 @@ export interface RunSegmentParams {
   /** Full actor map (name -> playerIndex: p1..pN plus aliases), sent on every run_segment. */
   actors: Record<string, number>;
   steps: WireStep[];
+  /** The spec's error rule, for a `log.noErrors` that runs on the node; omitted when it is the default. */
+  failOnError?: "any";
+  ignoreErrors?: string[];
 }
+
+/**
+ * Who wrote an error in the Output: the game's scripts (or a test's `lua` code), a plugin or Studio tool,
+ * or the engine (assets, uploads, services).
+ */
+export type LogOrigin = "script" | "plugin" | "engine";
 
 export type StepStatus = "passed" | "failed" | "skipped" | "cancelled";
 

@@ -7,8 +7,8 @@
 import type { RenderElement } from 'claude-code'
 
 import type { LiveRun, RunHistoryEntry, StepView } from '../../types'
-import { RUN_GLYPH, RUN_WORD, STEP_GLYPH, bar, budget, elapsedText, fmtBudget, fmtSeconds, isTerminal, padEnd, padStart, shortId, statusColor, truncate } from '../format'
-import { perTarget } from '../parse'
+import { RUN_GLYPH, RUN_WORD, STEP_GLYPH, bar, budget, divider, elapsedText, fmtBudget, fmtSeconds, isTerminal, padEnd, padStart, shortId, statusColor, truncate, waitText } from '../format'
+import { currentNote, perTarget } from '../parse'
 import type { Els } from './Band'
 
 export type PaneHandlers = {
@@ -56,6 +56,7 @@ export function renderPane(els: Els, ctx: PaneCtx, on: PaneHandlers): RenderElem
   const targetLine = targets.length > 1 ? targets.map((t) => `${t.tag} ${t.done}/${t.total}`).join('  ') : ''
   const anyFailed = targets.some((t) => t.failed > 0)
   const done = isTerminal(live.status)
+  const note = currentNote(live)
   const counter = `${live.finished}/${live.total} steps`
   const barWidth = Math.max(10, Math.min(30, w - counter.length - targetLine.length - 4))
 
@@ -64,7 +65,7 @@ export function renderPane(els: Els, ctx: PaneCtx, on: PaneHandlers): RenderElem
 
   // Rows everything but the step list takes, so the list gets the rest (never fewer than 8 or the whole list).
   const fixedRows =
-    3 + (live.launchMessage ? 1 : 0) + (live.error ? 1 : 0) + (live.paused ? 3 : 0) + (live.failure ? 2 + (live.failure.hint ? 1 : 0) : 0) + (logs.length > 0 ? logs.length + 2 : 0) + 2 + (recent.length > 0 ? recent.length + 2 : 0)
+    3 + (note ? 2 : 0) + (live.launchMessage ? 1 : 0) + (live.error ? 1 : 0) + (live.paused ? 3 : 0) + (live.failure ? 2 + (live.failure.hint ? 1 : 0) : 0) + (logs.length > 0 ? logs.length + 2 : 0) + 2 + (recent.length > 0 ? recent.length + 2 : 0)
   const stepRoom = Math.max(Math.min(live.steps.length + 2, 8), ctx.rows - fixedRows)
   const window = windowSteps(live.steps, stepRoom)
 
@@ -114,6 +115,16 @@ export function renderPane(els: Els, ctx: PaneCtx, on: PaneHandlers): RenderElem
         </Text>
       )}
       {live.error && <Text color="warning">{live.error}</Text>}
+      {note && (
+        <Box marginTop={1}>
+          <Text wrap="truncate-end">
+            <Text color={done ? 'error' : 'claude'} weight="semibold">
+              {done ? 'Failed while testing:' : 'Testing:'}
+            </Text>{' '}
+            <Text weight="semibold">{note}</Text>
+          </Text>
+        </Box>
+      )}
       {live.paused && (
         <Box flexDirection="column" marginTop={1}>
           <Text wrap="wrap">
@@ -128,7 +139,22 @@ export function renderPane(els: Els, ctx: PaneCtx, on: PaneHandlers): RenderElem
       <Text> </Text>
 
       {window.before > 0 && <Text dimColor>{`  ${window.before} earlier…`}</Text>}
-      {window.steps.map((s) => renderStep(els, s, w))}
+      {window.steps.map((s, i) => (
+        <Box flexDirection="column">
+          {startsSection(live.steps, window.before + i) && (
+            <Text weight="semibold" wrap="truncate-end">
+              {s.note}
+            </Text>
+          )}
+          {s.waitMs !== null && s.status !== 'failed' ? (
+            <Text color={s.status === 'running' ? 'claude' : undefined} dimColor={s.status !== 'running'} wrap="truncate-end">
+              {divider(waitText(s), w)}
+            </Text>
+          ) : (
+            renderStep(els, s, w)
+          )}
+        </Box>
+      ))}
       {window.after > 0 && <Text dimColor>{`  ${window.after} more pending…`}</Text>}
 
       {live.failure && (
@@ -302,10 +328,16 @@ function renderHistory(els: Els, history: RunHistoryEntry[], w: number): RenderE
   )
 }
 
+/** Whether a section heading stands above the i-th step. */
+function startsSection(steps: StepView[], i: number): boolean {
+  const note = steps[i]?.note ?? null
+  return note !== null && note !== (steps[i - 1]?.note ?? null)
+}
+
 /** Choose which steps to draw in `room` rows: keep the running (or first failed) step in view. */
 export function windowSteps(steps: StepView[], room: number): { steps: StepView[]; before: number; after: number } {
-  // Failed rows take up to three lines; budget for them.
-  const cost = (s: StepView) => (s.status === 'failed' ? 1 + (s.reason ? 1 : 0) + (s.hint ? 1 : 0) : 1)
+  // Failed rows take up to three lines, and the first step of a section has its heading; budget for them.
+  const cost = (s: StepView) => (s.status === 'failed' ? 1 + (s.reason ? 1 : 0) + (s.hint ? 1 : 0) : 1) + (startsSection(steps, steps.indexOf(s)) ? 1 : 0)
   const total = steps.reduce((n, s) => n + cost(s), 0)
   if (total <= room) return { steps, before: 0, after: 0 }
   const focus = Math.max(

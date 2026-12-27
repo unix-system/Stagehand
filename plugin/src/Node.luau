@@ -108,6 +108,7 @@ function Node.new(opts: { [string]: any })
 				type = "log",
 				level = entry.level,
 				message = entry.message,
+				origin = entry.origin,
 				node = orNull(self.nodeId),
 				stepId = orNull(entry.stepId),
 			})

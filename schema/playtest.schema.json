@@ -35,7 +35,8 @@
       "$ref": "#/$defs/duration"
     },
     "failOnError": {
-      "type": "boolean",
+      "description": "Which errors in the Output fail the active step: true = errors of scripts (asset, engine and plugin errors are ignored), any = every error, false = none.",
+      "enum": [true, false, "any"],
       "default": true
     },
     "ignoreErrors": {
@@ -268,8 +269,27 @@
         },
         {
           "$ref": "#/$defs/useStep"
+        },
+        {
+          "$ref": "#/$defs/noteStep"
         }
       ]
+    },
+    "noteStep": {
+      "description": "Not a step: a heading in plain English for the steps after it in this list, up to the next note. The Studio progress widget shows it while they run.",
+      "type": "object",
+      "required": [
+        "note"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "What these steps test, for the person who watches, e.g. \"A player with a gun becomes hostile\"."
+        }
+      }
     },
     "useStep": {
       "type": "object",
@@ -344,6 +364,11 @@
               {
                 "required": [
                   "pause"
+                ]
+              },
+              {
+                "required": [
+                  "note"
                 ]
               }
             ]
@@ -436,6 +461,11 @@
                 "required": [
                   "pause"
                 ]
+              },
+              {
+                "required": [
+                  "note"
+                ]
               }
             ]
           }
@@ -522,6 +552,11 @@
               {
                 "required": [
                   "pause"
+                ]
+              },
+              {
+                "required": [
+                  "note"
                 ]
               }
             ]

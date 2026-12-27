@@ -4,6 +4,7 @@ import type { RenderElement } from 'claude-code'
 
 import type { StepView } from '../types'
 import type { Els } from '../hooks/view/Band'
+import { toLive } from '../hooks/parse'
 import { renderPane, windowSteps } from '../hooks/view/Pane'
 
 /** A plain element table: enough to run the view functions outside a surface. */
@@ -28,10 +29,38 @@ describe('renderPane', () => {
   })
 })
 
+describe('sections and waits', () => {
+  test('says what is being tested, heads each section once and draws a wait as a line', () => {
+    const run = toLive(
+      {
+        runId: 'r_3',
+        name: 'guns',
+        status: 'running',
+        steps: [
+          { id: 'steps.1', display: 'do player.setTeam as p1', title: 'Join team Blue', target: 'server', player: 1, note: 'Guns make hostile', status: 'passed', durationMs: 5 },
+          { id: 'steps.2', display: 'do session.wait', title: 'Wait 8s', target: 'server', note: 'Guns make hostile', waitMs: 8000, status: 'running', startedAt: 1_000 },
+          { id: 'steps.4', display: 'do input.key as p2', title: 'Press E', target: 'client#2', player: 2, note: 'Red stays calm', status: 'pending' },
+        ],
+      },
+      null,
+      3_500,
+    )
+    const text = JSON.stringify(renderPane(fakeEls, { live: run, history: [], confirmCancel: false, width: 80, rows: 40, logLines: 0 }, { onCancel() {}, onContinue() {}, onCopyReport() {} }))
+    expect(text).toContain('Testing:')
+    expect(text.split('Guns make hostile').length - 1).toBe(2)
+    expect(text.split('Red stays calm').length - 1).toBe(1)
+    expect(text).toContain('─ waiting… (6s) ─')
+    expect(text).toContain('Join team Blue')
+    expect(text).toContain('P1')
+  })
+})
+
 function step(i: number, status: StepView['status'], extra: Partial<StepView> = {}): StepView {
   return {
     id: `s${i}`,
     label: `step ${i}`,
+    note: null,
+    waitMs: null,
     target: 'server',
     tag: 'SERVER',
     verb: 'lua',
@@ -51,6 +80,12 @@ describe('windowSteps', () => {
   test('shows everything when it fits', () => {
     const steps = [step(1, 'passed'), step(2, 'running'), step(3, 'pending')]
     expect(windowSteps(steps, 10)).toEqual({ steps, before: 0, after: 0 })
+  })
+
+  test('counts the headings of the sections', () => {
+    const steps = [step(1, 'passed', { note: 'A' }), step(2, 'running', { note: 'A' }), step(3, 'pending', { note: 'B' })]
+    expect(windowSteps(steps, 5).steps.length).toBe(3)
+    expect(windowSteps(steps, 4).steps.length).toBeLessThan(3)
   })
 
   test('keeps the running step in view in a small room', () => {

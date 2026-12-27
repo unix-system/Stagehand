@@ -15,7 +15,8 @@ export interface PlaytestSpec {
   tags?: string[];
   session?: SessionSpec;
   timeout?: string | number;
-  failOnError?: boolean;
+  /** true (default): errors of the game's scripts fail the test; "any": asset, engine and plugin errors too. */
+  failOnError?: boolean | "any";
   /** Lua patterns; error logs matching one are known noise: neither failOnError nor log.noErrors counts them. */
   ignoreErrors?: string[];
   actors?: Record<string, { player: number }>;
@@ -42,5 +43,5 @@ export interface Diagnostic {
   line?: number;
 }
 
-export const VERBS = ["do", "wait", "expect", "lua", "pause", "parallel", "each", "use"] as const;
+export const VERBS = ["do", "wait", "expect", "lua", "pause", "parallel", "each", "use", "note"] as const;
 export type StepVerb = (typeof VERBS)[number];

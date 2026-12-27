@@ -238,6 +238,52 @@ describe("runner: blue-team example end to end", () => {
     expect((await h.daemon.runs.start({ input: other }).done).status).toBe("failed");
   });
 
+  describe("errors that no script caused", () => {
+    const asset = { level: "error" as const, message: "Failed to load sound rbxassetid://1: Request asset was not found", origin: "engine" as const };
+    const plugin = { level: "error" as const, message: "Could not reach the server", origin: "plugin" as const };
+    const spec = (extra: Record<string, unknown>, steps: unknown[]) => ({ name: "noise", session: { players: 0 }, ...extra, steps });
+    const noisy = { lua: "return 1", label: "noisy" };
+    const start = (logs: Array<{ level: "error"; message: string; origin?: "script" | "plugin" | "engine" }>) =>
+      startHarness({ impl: (step) => (step.verb === "lua" ? { status: "passed", value: 1, logs } : { status: "passed" }) });
+
+    it("do not fail the run or log.noErrors, and the report says that they were ignored", async () => {
+      h = await start([asset, plugin]);
+      const r = await h.daemon.runs.start({ input: spec({}, [noisy, { expect: "log.noErrors" }]) }).done;
+      expect(r.status, JSON.stringify(r.failure)).toBe("passed");
+      expect(r.logCounts).toMatchObject({ error: 2, ignored: 2 });
+      expect(files(r.dir).summary).toMatch(/2 error\(s\) \(2 ignored: not from a script/);
+    });
+
+    it("are guessed from the text when the plugin sends no origin", async () => {
+      h = await start([{ level: "error", message: asset.message }]);
+      const r = await h.daemon.runs.start({ input: spec({}, [noisy]) }).done;
+      expect(r.status, JSON.stringify(r.failure)).toBe("passed");
+    });
+
+    it("fail the run with failOnError: any, except those in ignoreErrors", async () => {
+      h = await start([asset]);
+      const strict = await h.daemon.runs.start({ input: spec({ failOnError: "any" }, [noisy]) }).done;
+      expect(strict.status).toBe("failed");
+      expect(strict.failure!.reason).toMatch(/failOnError.*Failed to load sound/);
+      const known = await h.daemon.runs.start({ input: spec({ failOnError: "any", ignoreErrors: ["^Failed to load sound"] }, [noisy]) }).done;
+      expect(known.status, JSON.stringify(known.failure)).toBe("passed");
+    });
+
+    it("still fail the run when a script caused them, whatever the text", async () => {
+      h = await start([{ ...asset, origin: "script" }]);
+      const r = await h.daemon.runs.start({ input: spec({}, [noisy]) }).done;
+      expect(r.status).toBe("failed");
+    });
+
+    it("sends the error rule to nodes only when it is not the default", async () => {
+      h = await start([]);
+      await h.daemon.runs.start({ input: spec({}, [noisy]) }).done;
+      expect(h.studio.segments.at(-1)!.params).not.toHaveProperty("failOnError");
+      await h.daemon.runs.start({ input: spec({ failOnError: "any", ignoreErrors: ["x"] }, [noisy]) }).done;
+      expect(h.studio.segments.at(-1)!.params).toMatchObject({ failOnError: "any", ignoreErrors: ["x"] });
+    });
+  });
+
   it("failOnError: false ignores error logs", async () => {
     h = await startHarness({ impl: blueWorld({ errorOnEquip: true }) });
     const r = await h.daemon.runs.start({ input: BLUE_TEAM.replace("tags: [smoke, combat]", "tags: [smoke, combat]\nfailOnError: false") }).done;

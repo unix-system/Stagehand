@@ -1,5 +1,5 @@
 // Run-level types shared by the runner, reporter and MCP layer.
-import type { Actor, ErrorObject } from "../broker/protocol.js";
+import type { Actor, ErrorObject, LogOrigin } from "../broker/protocol.js";
 import type { Diagnostic } from "../spec/types.js";
 import type { Phase } from "./plan.js";
 
@@ -21,7 +21,12 @@ export interface LogRecord {
   nodeId: string;
   role: string;
   stepId: string | null;
-  /** Error matched the spec's `ignoreErrors`: it does not fail steps or `log.noErrors`. */
+  /** Errors only. */
+  origin?: LogOrigin;
+  /**
+   * The error does not fail steps or `log.noErrors`: it did not come from a script (and `failOnError` is not
+   * "any"), or it matched the spec's `ignoreErrors`.
+   */
   ignored?: boolean;
 }
 
@@ -36,6 +41,14 @@ export interface StepRecord {
   target: string;
   nodeId: string | null;
   soft: boolean;
+  /** The label, or the step in plain English, for the person who watches ("Press E"). */
+  title: string;
+  /** Index of the player that the step is about; absent when it is about none. */
+  player?: number;
+  /** The section's `note`: what these steps test. */
+  note?: string;
+  /** `session.wait` only: how long it waits (0 = not known before the run). */
+  waitMs?: number;
   /** Step budget (ms) as compiled; `expect` without `within` is instant (withinMs null). */
   timeoutMs: number;
   withinMs: number | null;
@@ -69,6 +82,8 @@ export type PauseAction = "continue" | "problem" | "stop";
 export interface FailureInfo {
   step: string | null;
   display: string | null;
+  /** What the failed section tests. */
+  note?: string;
   phase: Phase | null;
   reason: string;
   expected?: unknown;
@@ -96,7 +111,8 @@ export interface RunResult {
   vars: Record<string, unknown>;
   errors: Diagnostic[];
   warnings: Diagnostic[];
-  logCounts: { info: number; warn: number; error: number };
+  /** `ignored` is the part of `error` that could not fail the run. */
+  logCounts: { info: number; warn: number; error: number; ignored?: number };
 }
 
 /** Snapshot of a run that is still going (same shape, live status, no finishedAt). */

@@ -3,7 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { evaluateLogCondition, luaPatternToRegExp } from "../src/engine/logs.js";
+import { evaluateLogCondition, guessOrigin, luaPatternToRegExp } from "../src/engine/logs.js";
 import { validateInput } from "../src/engine/validate.js";
 import { Catalog } from "../src/spec/catalog.js";
 import { collectVarRefs, isTruthy, parseDuration, substituteVars, varRefName } from "../src/spec/values.js";
@@ -52,6 +52,29 @@ describe("log conditions", () => {
     expect(evaluateLogCondition("log.matches", { pattern: "Round %d" }, logs).ok).toBe(true);
     expect(evaluateLogCondition("log.matches", { pattern: "ammo", level: "error" }, logs).ok).toBe(false);
     expect(evaluateLogCondition("log.noErrors", {}, logs).ok).toBe(true);
+  });
+  // Messages from real runs.
+  it("guesses the origin of an error that carries none", () => {
+    for (const m of [
+      "Failed to upload TexturePack (Reason: PublishService AssetUpload failed. Info:  HTTP StatusCode: 429, Message: ). PBR textures may not be visible in game.",
+      "Unable to load plugin icon: rbxassetid://123",
+      "The experience doesn't have access permission to use asset id 123. Click to share access",
+      "Failed to load sound rbxassetid://123: User is not authorized to access Asset.",
+      "MeshContentProvider failed to process https://assetdelivery.roblox.com/v1/asset?id=123 because 'could not fetch'",
+      "Unable to load MaterialService.Metal1 - ColorMap 'rbxassetid://123' (Error: HTTP 503 (Service Unavailable)).",
+      "Unable to generate 'MaterialService.smooth floor' due to some of the textures being unavailable. Change a TextureId property to retry.",
+    ])
+      expect(guessOrigin(m), m).toBe("engine");
+    for (const m of [
+      "ReplicatedStorage.v2.Codebase.UI.Folder:12: attempt to index nil with number",
+      'Center (Required) is not a valid member of Model "Workspace.Map.Sliding Doors 2"',
+      "Workspace.Sliding Doors.Main:5: could not play rbxassetid://123",
+      "StagehandLua:2: Expected identifier when parsing expression, got '$'",
+      "something unknown",
+    ])
+      expect(guessOrigin(m), m).toBe("script");
+    expect(guessOrigin("cloud_123.Atmos.Script:20: HTTP 403")).toBe("plugin");
+    expect(guessOrigin("user_Tool.rbxm.Tool.Main:3: nope")).toBe("plugin");
   });
 });
 

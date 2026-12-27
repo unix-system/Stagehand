@@ -14,7 +14,8 @@ import type { Catalog } from "../spec/catalog.js";
 import type { Diagnostic, Step } from "../spec/types.js";
 import { formatDuration, isTruthy, substituteVars } from "../spec/values.js";
 import type { RunsStore } from "../store/runs.js";
-import { compileIgnore, evaluateLogCondition } from "./logs.js";
+import { describeStep } from "./describe.js";
+import { compileIgnore, countLogs, evaluateLogCondition, guessOrigin } from "./logs.js";
 import {
   type DaemonNode,
   type NodeTarget,
@@ -204,6 +205,7 @@ export class Run {
         id: s.id,
         phase: s.phase,
         display: s.display,
+        title: s.label ?? describeStep(s),
         verb: s.verb,
         name: s.name,
         label: s.label,
@@ -211,6 +213,9 @@ export class Run {
         target: s.daemon ? "daemon" : targetKey(s.target),
         nodeId: null,
         soft: s.soft,
+        ...(s.player !== null ? { player: s.player } : {}),
+        ...(s.note !== null ? { note: s.note } : {}),
+        ...(s.waitMs !== null ? { waitMs: s.waitMs } : {}),
         timeoutMs: s.timeoutMs,
         withinMs: s.withinMs,
         status: "pending",
@@ -250,6 +255,11 @@ export class Run {
     if (!p) return false;
     p.answer({ action, by, note: note?.trim() || undefined });
     return true;
+  }
+
+  /** Run time so far, or of the whole run once it is over. */
+  elapsedMs(): number {
+    return this.result?.durationMs ?? Date.now() - this.startedAt.getTime();
   }
 
   get totalSteps(): number {
@@ -433,9 +443,22 @@ export class Run {
       role: node.role === "client" ? `client#${node.playerIndex ?? "?"}` : node.role,
       stepId,
     };
-    if (level === "error" && this.ignoreErrors.some((re) => re.test(log.message))) log.ignored = true;
+    if (level === "error") {
+      const { origin } = ev;
+      log.origin = origin === "script" || origin === "plugin" || origin === "engine" ? origin : guessOrigin(log.message);
+      const foreign = log.origin !== "script" && this.plan?.failOnError !== "any";
+      if (foreign || this.ignoreErrors.some((re) => re.test(log.message))) log.ignored = true;
+    }
     this.logs.push(log);
-    this.emit("log", { level, message: log.message, node: node.nodeId, role: log.role, stepId, ...(log.ignored ? { ignored: true } : {}) });
+    this.emit("log", {
+      level,
+      message: log.message,
+      node: node.nodeId,
+      role: log.role,
+      stepId,
+      ...(log.origin ? { origin: log.origin } : {}),
+      ...(log.ignored ? { ignored: true } : {}),
+    });
     if (level !== "error" || log.ignored || !this.plan?.failOnError || !this.phaseActive) return;
     const target = stepId ?? this.activeStepId();
     const rec = target ? this.records.get(target) : undefined;
@@ -458,6 +481,12 @@ export class Run {
     this.setFailed(rec);
     this.stepEvent(rec, "step.failed", { reason: rec.reason, error: rec.error, actual: rec.actual, expected: rec.expected });
     if (!rec.soft) this.abortRun("failed");
+  }
+
+  /** What a node needs to judge errors like `onLog` does; nothing for the default rule. */
+  private errorRule(): Pick<RunSegmentParams, "failOnError" | "ignoreErrors"> {
+    const { failOnError, ignoreErrors = [] } = this.plan ?? {};
+    return { ...(failOnError === "any" ? { failOnError } : {}), ...(ignoreErrors.length ? { ignoreErrors } : {}) };
   }
 
   private activeStepId(): string | null {
@@ -702,11 +731,14 @@ export class Run {
   }
 
   private toWire(s: PlanStep): WireStep {
+    const params = substituteVars(s.params, this.vars) as Record<string, unknown>;
+    const rec = this.records.get(s.id);
+    if (rec && s.label === null) rec.title = describeStep({ ...s, params }); // saved variables have a value by now
     return {
       id: s.id,
       verb: s.verb,
       name: s.name,
-      params: substituteVars(s.params, this.vars) as Record<string, unknown>,
+      params,
       timeoutMs: s.timeoutMs,
       withinMs: s.withinMs,
       soft: s.soft,
@@ -745,6 +777,7 @@ export class Run {
       vars: { ...this.vars },
       actors: { ...(this.plan?.actors ?? {}) },
       steps: seg.steps.map((s) => this.toWire(s)),
+      ...this.errorRule(),
     };
     const budget = seg.steps.reduce((a, s) => a + stepBudget(s), 0) + DAEMON_TIMEOUT_SLACK_MS;
     this.dispatched = true;
@@ -1037,6 +1070,7 @@ export class Run {
       vars: { ...this.vars },
       actors: { ...(this.plan?.actors ?? {}) },
       steps: [this.toWire(u)],
+      ...this.errorRule(),
     };
     signal.addEventListener("abort", () => void this.deps.registry.send(node.nodeId, "cancel", { segmentId: u.id }, { timeoutMs: 5_000 }).catch(() => {}), { once: true });
     const res = (await this.deps.registry.send(node.nodeId, "run_segment", params, {
@@ -1085,10 +1119,13 @@ export class Run {
       const rec = this.records.get(firstId)!;
       const from = (rec.startedAt ?? this.t0) - this.t0 - 2_000;
       const to = (rec.startedAt ?? this.t0) - this.t0 + (rec.durationMs ?? 0) + 1_000;
-      const logsAround = this.logs.filter((l) => l.stepId === rec.id || (l.t >= from && l.t <= to)).slice(-30);
+      const around = this.logs.filter((l) => l.stepId === rec.id || (l.t >= from && l.t <= to));
+      // A burst of asset errors must not push the relevant lines out.
+      const logsAround = (around.length > 30 ? around.filter((l) => !l.ignored) : around).slice(-30);
       return {
         step: rec.id,
         display: rec.display,
+        ...(rec.note !== undefined ? { note: rec.note } : {}),
         phase: rec.phase,
         reason: rec.reason ?? (rec.error?.message || "step failed (the node sent no reason)"),
         expected: rec.expected,
@@ -1113,8 +1150,7 @@ export class Run {
     const steps = [...this.records.values()];
     const counts = { passed: 0, failed: 0, skipped: 0, cancelled: 0, pending: 0 };
     for (const s of steps) counts[(s.status === "running" ? "pending" : s.status) as keyof typeof counts]++;
-    const logCounts = { info: 0, warn: 0, error: 0 };
-    for (const l of this.logs) logCounts[l.level]++;
+    const logCounts = countLogs(this.logs);
     return {
       runId: this.id,
       name: this.name,
@@ -1158,8 +1194,7 @@ export class Run {
       if (s.status === "running") s.status = "cancelled";
       counts[s.status as keyof typeof counts]++;
     }
-    const logCounts = { info: 0, warn: 0, error: 0 };
-    for (const l of this.logs) logCounts[l.level]++;
+    const logCounts = countLogs(this.logs);
     const result: RunResult = {
       runId: this.id,
       name: this.name,

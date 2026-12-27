@@ -6,6 +6,7 @@ actors:
   blue: { player: 1 }
   red:  { player: 2 }
 steps:
+  - note: Blue and Red spawn as different teams
   - { do: player.setTeam, as: blue, team: Blue }
   - { do: player.setTeam, as: red,  team: Red }
   # The same three spawn steps for each player, from playtests/_shared/spawn-and-check.fragment.yaml.
@@ -13,6 +14,7 @@ steps:
   - { use: spawn-and-check, as: p2 }
   - { expect: player.onTeam, as: blue, team: Blue }
   - { expect: player.onTeam, as: red,  team: Red }
+  - note: Both turn hostile when they take out the Gun at the same time
   - parallel:
       - { do: character.equipTool, as: p1, tool: Gun }
       - { do: character.equipTool, as: p2, tool: Gun }
