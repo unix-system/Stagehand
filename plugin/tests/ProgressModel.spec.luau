@@ -131,6 +131,28 @@ describe("ProgressModel", function()
 		)
 	end)
 
+	it("low panel: one line per column says what runs now", function()
+		eq(PM.isCompact(24), true)
+		eq(PM.isCompact(300), false)
+		local steps = {
+			step("steps.1.parallel.0.0", "server", "passed", { player = 1 }),
+			step("steps.1.parallel.1.0", "server", "passed"),
+			step("steps.1.parallel.1.1", "server", "running", { waitMs = 8000 }),
+			step("steps.1.parallel.1.2", "server", "pending", { display = "Check it" }),
+		}
+		local columns = PM.timeline(steps, "running", nil)[1].columns
+		eq(PM.columnText(columns[1]), "waiting for SERVER")
+		eq(PM.columnText(columns[2], 2000), "waiting… (6s)")
+		steps[3].status = "passed"
+		eq(
+			PM.columnText(PM.timeline(steps, "running", nil)[1].columns[2]),
+			"Check it",
+			"between two steps: the next one"
+		)
+		steps[4].status = "failed"
+		eq(PM.timeline(steps, "failed", nil)[1].columns[2].current.id, "steps.1.parallel.1.2")
+	end)
+
 	it("timeline: long branches fold on their own, and their notes stand in their column", function()
 		local steps = {}
 		for b = 0, 1 do

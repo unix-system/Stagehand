@@ -63,7 +63,8 @@ function Progress.new(plugin: Plugin, opts: { autoOpen: boolean? }?)
 		rows = {}, -- drawn rows and columns by their key in the model
 		live = {}, -- { row, step } of the running steps on screen, for the clocks
 		open = {}, -- keys of the rows the person unfolded in this run
-		focus = nil, -- key of the row the list last scrolled to
+		focus = nil, -- key of the row the list last scrolled to; "" = the top
+		compact = false, -- parallel steps take one line, in a low panel
 		touchedAt = -math.huge, -- os.clock() when the person last scrolled or unfolded something
 		runId = nil,
 		snapshot = nil,
@@ -303,6 +304,12 @@ function Progress:_layout()
 	self.pausePane.Size = UDim2.new(1, 0, 0, at.cardHeight)
 	self.list.Position = UDim2.fromOffset(0, at.listTop)
 	self.list.Size = UDim2.new(1, 0, 0, math.max(0, height - at.listTop))
+	local compact = Model.isCompact(height - at.listTop)
+	if compact ~= self.compact then
+		self.compact = compact
+		self.focus = nil
+		self:_render()
+	end
 end
 
 -- Rows -----------------------------------------------------------------------------------------
@@ -478,12 +485,13 @@ end
 
 --- Branches that run together: columns side by side, two in a row.
 function build.parallel(_self)
+	local padding = pad(0, 4)
 	local frame = new("Frame", {
 		Size = UDim2.fromScale(1, 0),
 		AutomaticSize = Enum.AutomaticSize.Y,
 		BackgroundTransparency = 1,
 	}, {
-		pad(0, 4),
+		padding,
 		new("UIListLayout", {
 			FillDirection = Enum.FillDirection.Horizontal,
 			SortOrder = Enum.SortOrder.LayoutOrder,
@@ -491,10 +499,11 @@ function build.parallel(_self)
 			Wraps = true,
 		}),
 	})
-	return { frame = frame }
+	return { frame = frame, padding = padding }
 end
 
 function build.column(_self)
+	local padding = pad(4, 6)
 	local frame = new("Frame", {
 		Size = UDim2.new(0.5, -3, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y,
@@ -502,7 +511,7 @@ function build.column(_self)
 		BackgroundTransparency = 0.95,
 	}, {
 		corner(6),
-		pad(4, 6),
+		padding,
 		new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2) }),
 	})
 	local stroke = new("UIStroke", { Transparency = 0.5, Parent = frame })
@@ -535,7 +544,24 @@ function build.column(_self)
 		LayoutOrder = 1000,
 		Parent = frame,
 	})
-	return { frame = frame, stroke = stroke, title = title, time = time, waiting = waiting }
+	-- the whole column in one line, for a low panel: "YOU  Hold E for 2s"
+	local oneLine = text({
+		Size = UDim2.new(1, 0, 0, 16),
+		TextSize = 11,
+		RichText = true,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Visible = false,
+		Parent = frame,
+	})
+	return {
+		frame = frame,
+		padding = padding,
+		stroke = stroke,
+		title = title,
+		time = time,
+		waiting = waiting,
+		oneLine = oneLine,
+	}
 end
 
 local fill = {}
@@ -590,7 +616,14 @@ function fill.heading(_self, row, r)
 	end
 end
 
+local function escape(s: string): string
+	return (s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+end
+
 function fill.parallel(self, row, r)
+	local compact = self.compact
+	local edge = UDim.new(0, if compact then 1 else 4)
+	row.padding.PaddingTop, row.padding.PaddingBottom = edge, edge
 	for i, c in ipairs(r.columns) do
 		local column = self:_take("column", c.key, row.frame, i)
 		local busy = c.status == "running"
@@ -598,9 +631,18 @@ function fill.parallel(self, row, r)
 		column.title.TextColor3 = tagColor(c.title)
 		column.stroke.Color = if busy then C.running elseif c.status == "failed" then C.failed else C.track
 		column.waiting.Text = c.waiting or ""
-		column.waiting.Visible = c.waiting ~= nil
+		column.waiting.Visible = c.waiting ~= nil and not compact
 		column.time.Text = ""
-		self:_draw(column.frame, c.rows, c.tags, column)
+		column.title.Visible = not compact
+		column.oneLine.Visible = compact
+		column.model = c
+		local inner = UDim.new(0, if compact then 3 else 6)
+		column.padding.PaddingTop, column.padding.PaddingBottom = inner, inner
+		if compact then
+			self:_clock(column, c.current)
+		else
+			self:_draw(column.frame, c.rows, c.tags, column)
+		end
 	end
 end
 
@@ -634,6 +676,12 @@ function Progress:_clock(row, s)
 	local elapsed = if running then self:_elapsed(s) else nil
 	if running then
 		self.live[row] = s
+	end
+	if row.oneLine then
+		local color = tagColor(row.model.title):ToHex()
+		local what = escape(Model.columnText(row.model, elapsed))
+		row.oneLine.Text = `<font color="#{color}"><b>{escape(row.model.title)}</b></font>  {what}`
+		return
 	end
 	if row.fill then
 		row.label.Text = Model.waitText(s, elapsed)
@@ -809,7 +857,9 @@ function Progress:_render()
 	end
 
 	-- Keep the current step in view in a low panel, unless the person looks at something else.
+	local focused = false
 	for _, r in ipairs(rows) do
+		focused = focused or r.focus == true
 		if r.focus and r.key ~= self.focus and os.clock() - self.touchedAt > HANDS_OFF then
 			self.focus = r.key
 			local frame = self.rows[r.key].frame
@@ -820,6 +870,11 @@ function Progress:_render()
 				list.CanvasPosition = Vector2.new(0, math.max(0, y - math.min(56, spare)))
 			end)
 		end
+	end
+
+	if not focused and self.focus ~= "" then
+		self.focus = "" -- the results after a run: from the top
+		self.list.CanvasPosition = Vector2.zero
 	end
 
 	if status == "running" then

@@ -140,7 +140,7 @@ With the HTTP transport, select **Progress** in the client window's Stagehand to
 - **Timed waits:** a `wait: 8s` step is a line across the list with a countdown, for example `waiting… (6s)`.
 - **Times:** the widget shows a time for steps of 0.1 seconds or more. It turns amber and shows the time limit after 75% of the limit.
 - **After the run:** a test with notes shows one row per note with its result, and the failed steps. Select a row to see its steps.
-- **Short panels:** a panel with little height shows the header in one line, so that the note and the active step stay visible.
+- **Short panels:** a panel with little height shows the header in one line, so that the note and the active step stay visible. Each column of a `parallel` step then takes one line.
 - **Titles:** the widget shows the step's `label` value, or a plain-English title. Lua steps without labels show their code. Add a label to each Lua step.
 
 If you scroll or open a row, the list does not follow the test for eight seconds.

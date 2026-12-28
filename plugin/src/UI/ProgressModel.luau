@@ -40,7 +40,15 @@ export type Row = {
 	folds: boolean?, -- heading: it can be unfolded
 	columns: { Column }?, -- parallel
 }
-export type Column = { key: string, title: string, status: string, rows: { Row }, waiting: string?, tags: boolean }
+export type Column = {
+	key: string,
+	title: string,
+	status: string,
+	rows: { Row },
+	current: Step, -- what the branch does now, else next or last
+	waiting: string?,
+	tags: boolean,
+}
 
 -- Rows around the current one; the rest folds.
 ProgressModel.BEFORE = 2
@@ -112,6 +120,21 @@ end
 
 local buildRows: (any, { Step }, number, number, number, string?) -> { Row }
 
+--- The step a branch is at: the running one, else the next one, else (all done) the failed or last one.
+local function currentOf(steps: { Step }): Step
+	local pending, failed = nil, nil
+	for _, s in ipairs(steps) do
+		if s.status == "running" then
+			return s
+		elseif s.status == "pending" then
+			pending = pending or s
+		elseif s.status == "failed" then
+			failed = failed or s
+		end
+	end
+	return pending or failed or steps[#steps]
+end
+
 --- The columns of a parallel block. `note` is the section the block is in.
 local function columnsOf(ctx: any, steps: { Step }, branches: { any }, from: number, note: string?): { Column }
 	local columns: { Column } = {}
@@ -130,6 +153,7 @@ local function columnsOf(ctx: any, steps: { Step }, branches: { any }, from: num
 			key = key,
 			title = if #names == 0 then "CHECKS" else table.concat(names, " + "),
 			status = ProgressModel.rollup(own),
+			current = currentOf(own),
 			rows = ProgressModel.window(
 				ctx,
 				buildRows(ctx, steps, b.first, b.last, from, note),
@@ -370,6 +394,22 @@ function ProgressModel.currentNote(steps: { Step }, status: string, mine: string
 	return if at and status == "running" then at.note else nil, false
 end
 
+--- Whether a list this high has room for one line per column only: whole columns would hide what runs now.
+function ProgressModel.isCompact(listHeight: number): boolean
+	return listHeight < ProgressModel.COLUMNS_MIN
+end
+
+--- That one line: what the branch does now, or whom it waits for.
+function ProgressModel.columnText(column: Column, elapsedMs: number?): string
+	local s = column.current
+	if column.waiting then
+		return column.waiting
+	elseif s.waitMs and s.status ~= "failed" then
+		return ProgressModel.waitText(s, elapsedMs)
+	end
+	return tostring(s.display or s.id)
+end
+
 --- Note of one step.
 function ProgressModel.noteOf(steps: { Step }, stepId: string?): string?
 	for _, s in ipairs(steps) do
@@ -448,6 +488,7 @@ end
 ProgressModel.HEADER_FULL = 80
 ProgressModel.HEADER_LINE = 32
 ProgressModel.LIST_MIN = 60
+ProgressModel.COLUMNS_MIN = 110
 ProgressModel.ROW = 24
 ProgressModel.NOTE_LINE = 30
 ProgressModel.GAP = 8

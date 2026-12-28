@@ -24,7 +24,7 @@ design; `docs/protocol.md`, `docs/spec.md` and `schema/*.json` are the contracts
 pnpm install --frozen-lockfile
 pnpm -r build && pnpm -r test                     # daemon: tsc build + vitest (275 tests)
 pnpm --filter stagehand-mcp lint                  # tsc --noEmit
-lune run plugin/tests/run.luau                    # plugin unit tests against a stub DataModel (119)
+lune run plugin/tests/run.luau                    # plugin unit tests against a stub DataModel (120)
 lune run tools/gen-catalog.luau schema/catalog.json && git diff --exit-code schema/catalog.json
 stylua --check --config-path plugin/stylua.toml plugin hooks tools examples/place/src
 cd plugin && selene generate-roblox-std && selene . ../hooks   # needs network for the API dump
